@@ -1,1028 +1,857 @@
-import Foundation
-import Combine
-import FirebaseFirestore
-import SwiftUI
+//
+//  FunFactViewModel.swift
+//  Bashkah
+//
+//  Features:
+//  - 10-second voting timer per fact (host writes roundStartedAt to Firestore)
+//  - Auto-advance after answer reveal (host fires nextFact after 4 sec)
+//  - Ranking: score DESC → avgResponseTime ASC (faster correct answers win tiebreaker)
+//  - responseTimeMs stored per vote; player avgResponseTime updated via incremental avg
+//
 
+import Foundation
+import SwiftUI
+import FirebaseFirestore
+
+// MARK: - Game Phase
+enum FFGamePhase: Equatable {
+    case idle
+    case creatingRoom
+    case joiningRoom
+    case lobby
+    case writing
+    case voting
+    case showingAnswer
+    case finished
+    case error(String)
+}
+
+// MARK: - Game Config
+enum FFGameConfig {
+    static let factsPerPlayer: Int = 5
+    static let votingSeconds:  Int = 10
+    static let revealSeconds:  Int = 4
+}
+
+// MARK: - Models
+struct FFRoom {
+    let roomId:            String
+    let roomNumber:        String
+    let hostId:            String
+    var currentFactDocId:  String
+    var currentRoundIndex: Int
+    var totalFacts:        Int
+    var factOrder:         [String]
+    var playerCount:       Int    = 0
+    var status:            String = "waiting"
+    var roundStartedAt:    Date?
+}
+
+struct FFPlayer: Identifiable, Hashable {
+    let id:                String
+    let name:              String
+    var score:             Int
+    var isHost:            Bool
+    var isReady:           Bool
+    var hasSubmittedFacts: Bool
+    var avgResponseTime:   Double   // ms — lower = faster, tiebreaker
+    var totalCorrectVotes: Int
+}
+
+struct FFFactCard: Identifiable {
+    let id:         String
+    let authorId:   String
+    let authorName: String
+    let text:       String
+    var voterIds:   [String]
+}
+
+struct FFPlayerScore: Identifiable {
+    let id:              String
+    let name:            String
+    let score:           Int
+    let avgResponseTime: Double
+    let rank:            Int
+}
+
+// MARK: - ViewModel
 class FunFactViewModel: ObservableObject {
 
-    // MARK: - Published Properties (State)
-    @Published var currentPlayer: FunFactPlayer?
-    @Published var gameRoom: FunFactRoom?
-    @Published var currentPlayerFacts: [String] = Array(repeating: "", count: 5)
+    // MARK: - Published State
+    @Published var phase:   FFGamePhase = .idle
+    @Published var room:    FFRoom?
+    @Published var players: [FFPlayer] = []
+
+    // Writing phase
     @Published var currentFactIndex: Int = 0
-    @Published var selectedVote: UUID? = nil
-    @Published var showingAnswer: Bool = false
-    @Published var errorMessage: String?
-    @Published var isLoading: Bool = false
-    @Published var finalResults: [PlayerScore] = []
-    @Published var currentDisplayFact: FunFact?
 
-    // ✅ Firestore tracking
-    @Published var currentFactDocId: String? = nil
-    @Published var currentFactPlayerId: String? = nil
+    // Voting phase
+    @Published var currentFact:           FFFactCard?
+    @Published var currentRoundIndex:     Int    = 0
+    @Published var totalFacts:            Int    = 0
+    @Published var selectedVoteId:        String? = nil
+    @Published var showingAnswer:         Bool   = false
+    @Published var currentPlayerHasVoted: Bool   = false
 
-    // MARK: - Navigation Published Properties
-    @Published var navigateToWriting: Bool = false
-    @Published var showExitAlert: Bool = false
+    /// Countdown seconds left for voting (10 → 0)
+    @Published var votingSecondsLeft: Int = FFGameConfig.votingSeconds
+    /// Countdown seconds left for answer reveal (4 → 0)
+    @Published var revealSecondsLeft: Int = FFGameConfig.revealSeconds
 
-    // ✅ Global phase state for UI (fix stuck navigation)
-    @Published var phaseString: String = ""
-    @Published var shouldNavigateToVoting: Bool = false
+    // Results
+    @Published var finalResults: [FFPlayerScore] = []
 
-    // MARK: - Firebase Manager
-    let firebaseManager = FirebaseMultiplayerManager()
+    // UI helpers
+    @Published var showExitAlert: Bool   = false
+    @Published var errorMessage:  String? = nil
 
-    // MARK: - Private Properties
-    private var cancellables = Set<AnyCancellable>()
-    private var factsListener: ListenerRegistration?
-    private var votesListener: ListenerRegistration?
-    private var roomPhaseListener: ListenerRegistration?
+    // MARK: - Firebase
+    private let db = Firestore.firestore()
+    private var roomListener:    ListenerRegistration?
     private var playersListener: ListenerRegistration?
+    private var factsListener:   ListenerRegistration?
 
-    // ✅ Voting progression (host)
-    private var votingPlayersListener: ListenerRegistration?
-    private var lastRevealFactDocId: String? = nil
+    // Timers
+    private var votingTimer: Timer?
+    private var revealTimer: Timer?
 
-    // ✅ Guards to stop repeated shuffle during voting
-    private var didStartShuffle: Bool = false
-    private var latestPhase: String = ""
-    private var latestFactsShuffled: Bool = false
+    // Guards
+    private var didBeginVoting:      Bool   = false
+    private var didShowAnswer:        Bool   = false
+    private var currentVotingFactId:  String = ""
 
-    // ✅ Stable player id/name
-    private let stablePlayerId: String
-    private let stablePlayerName: String
+    // Timestamp from Firestore for accurate response time
+    private var roundStartDate: Date?
 
-    // ✅ Ensure we don't create multiple room phase listeners
-    private var listeningRoomId: String? = nil
-
-    // MARK: - Computed Properties
-    var roomNumber: String { gameRoom?.roomNumber ?? "-----" }
-    var playerCount: Int { firebaseManager.connectedPlayers.count }
-    var players: [GamePlayer] { firebaseManager.connectedPlayers }
-    var isHost: Bool { currentPlayer?.isHost ?? false }
-
-    var isJoker: Bool {
-        guard let playerID = currentPlayer?.id,
-              let jokerID = gameRoom?.jokerPlayerID else { return false }
-        return playerID == jokerID
+    // MARK: - Stable Identity
+    var currentPlayerId: String {
+        if let id = UserDefaults.standard.string(forKey: "playerId"), !id.isEmpty { return id }
+        let newId = UUID().uuidString
+        UserDefaults.standard.set(newId, forKey: "playerId")
+        return newId
+    }
+    var currentPlayerName: String {
+        guard let n = UserDefaults.standard.string(forKey: "playerName"),
+              !n.trimmingCharacters(in: .whitespaces).isEmpty else { return "مجهول" }
+        return n
     }
 
-    var canStartGame: Bool { isHost && (gameRoom?.canStartGame ?? false) }
-    var canStartWriting: Bool { isHost && firebaseManager.connectedPlayers.count >= 2 }
-    var availableRooms: [String] { firebaseManager.availableRooms.map { $0.roomNumber }.sorted() }
+    // MARK: - Computed
+    var isHost: Bool          { room?.hostId == currentPlayerId }
+    var canStartWriting: Bool { isHost && players.count >= 2 }
+    var roomNumber: String    { room?.roomNumber ?? "-----" }
 
-    // MARK: - Initialization
-    init() {
-        if let existing = UserDefaults.standard.string(forKey: "playerId"), !existing.isEmpty {
-            stablePlayerId = existing
-        } else {
-            let newId = UUID().uuidString
-            stablePlayerId = newId
-            UserDefaults.standard.set(newId, forKey: "playerId")
-        }
-
-        if let existingName = UserDefaults.standard.string(forKey: "playerName"), !existingName.isEmpty {
-            stablePlayerName = existingName
-        } else {
-            stablePlayerName = "Player"
-        }
-
-        setupFirebaseCallbacks()
+    var allSubmittedFacts: Bool {
+        !players.isEmpty && players.allSatisfy { $0.hasSubmittedFacts }
     }
 
-    // MARK: - Setup Firebase Callbacks
-    private func setupFirebaseCallbacks() {
-        firebaseManager.onPlayerJoined = { [weak self] player in
-            self?.handlePlayerJoined(player)
-        }
-
-        firebaseManager.onPlayerLeft = { [weak self] player in
-            self?.handlePlayerLeft(player)
-        }
-
-        firebaseManager.onGameStateChanged = { [weak self] state in
-            self?.handleGameStateChanged(state)
-        }
-
-        firebaseManager.onRoomUpdated = { [weak self] in
-            self?.handleRoomUpdated()
-        }
+    var allVoted: Bool {
+        guard let fact = currentFact else { return false }
+        let eligible = players.filter { $0.id != fact.authorId }
+        guard !eligible.isEmpty else { return true }
+        return fact.voterIds.count >= eligible.count
     }
 
-    // MARK: - Room Lobby Logic
-    func setupRoomLobby() {
-        setupGameListeners()
-        startRoomPhaseListenerIfNeeded()   // ✅ important
-        print("🏠 Room lobby setup complete")
-    }
+    // MARK: - Init
+    init() {}
 
-    func copyRoomNumber() {
-        UIPasteboard.general.string = gameRoom?.roomNumber
-        print("📋 Room number copied: \(gameRoom?.roomNumber ?? "")")
-    }
+    // ─────────────────────────────────────────────
+    // MARK: - HOST: Create Room
+    // ─────────────────────────────────────────────
+    func createRoom() {
+        let number = String(format: "%05d", Int.random(in: 10000...99999))
+        phase = .creatingRoom
+        didBeginVoting = false
 
-    func angleForPlayer(at index: Int) -> Double {
-        let total = firebaseManager.connectedPlayers.count
-        let angleStep = (2 * .pi) / Double(max(total, 1))
-        return angleStep * Double(index) - .pi / 2
-    }
-
-    func handleLeaveRoom() { leaveRoom() }
-
-    // MARK: - Start Writing Phase (Host Action)
-    func startWritingPhase() {
-        guard isHost else {
-            print("⚠️ Only host can start writing phase")
-            return
-        }
-
-        guard canStartWriting else {
-            errorMessage = "يجب أن يكون هناك لاعبان على الأقل"
-            return
-        }
-
-        isLoading = true
-        didStartShuffle = false
-        latestFactsShuffled = false
-        shouldNavigateToVoting = false
-
-        guard let roomId = firebaseManager.currentRoom?.roomId else {
-            isLoading = false
-            return
-        }
-
-        let randomPlayer = firebaseManager.connectedPlayers.randomElement()
-        let jokerId = randomPlayer?.id ?? stablePlayerId
-
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .updateData([
-                "currentPhase": "writingFacts",
-                "status": "playing",
-                "jokerPlayerId": jokerId,
-                "currentFactIndex": 0,
-                "factsShuffled": false
-            ]) { [weak self] error in
-                DispatchQueue.main.async {
-                    self?.isLoading = false
-
-                    if let error = error {
-                        print("❌ Error updating phase: \(error.localizedDescription)")
-                        self?.errorMessage = "حدث خطأ أثناء بدء اللعبة"
-                    } else {
-                        print("✅ Writing phase started - Joker: \(jokerId)")
-                        self?.gameRoom?.jokerPlayerID = UUID(uuidString: jokerId)
-                        self?.navigateToWriting = true
-                        self?.startRoomPhaseListenerIfNeeded() // ✅ important
-                    }
-                }
-            }
-    }
-
-    // MARK: - Create Room (Host)
-    func createRoom(playerName: String) {
-        UserDefaults.standard.set(playerName, forKey: "playerName")
-
-        let roomNumber = String(format: "%05d", Int.random(in: 10000...99999))
-
-        let player = FunFactPlayer(
-            name: playerName,
-            deviceID: stablePlayerId,
-            isHost: true
-        )
-
-        currentPlayer = player
-
-        firebaseManager.hostRoom(roomNumber: roomNumber, gameType: .fact)
-
-        gameRoom = FunFactRoom(
-            roomNumber: roomNumber,
-            players: [player],
-            hostDeviceID: stablePlayerId
-        )
-
-        didStartShuffle = false
-        latestFactsShuffled = false
-        latestPhase = ""
-        lastRevealFactDocId = nil
-        shouldNavigateToVoting = false
-
-        print("🟢 Created Fun Fact room: \(roomNumber)")
-    }
-
-    // MARK: - Browse Rooms
-    func startBrowsing() { firebaseManager.startBrowsing(for: .fact) }
-    func stopBrowsing() { firebaseManager.stopBrowsing() }
-
-    // MARK: - Join Room
-    func joinRoom(roomNumber: String, playerName: String) {
-        isLoading = true
-        errorMessage = nil
-        UserDefaults.standard.set(playerName, forKey: "playerName")
-        shouldNavigateToVoting = false
-
-        let player = FunFactPlayer(
-            name: playerName,
-            deviceID: stablePlayerId
-        )
-
-        currentPlayer = player
-
-        if let room = firebaseManager.availableRooms.first(where: { $0.roomNumber == roomNumber }) {
-            firebaseManager.joinRoom(room)
-
-            gameRoom = FunFactRoom(
-                roomNumber: roomNumber,
-                players: [player],
-                hostDeviceID: room.hostId
-            )
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.isLoading = false
-                self?.startRoomPhaseListenerIfNeeded() // ✅ important
-                print("✅ Joined room: \(roomNumber)")
-            }
-        } else {
-            errorMessage = "الغرفة غير موجودة"
-            isLoading = false
-        }
-    }
-
-    // MARK: - Submit Facts
-    func submitFacts() {
-        guard var player = currentPlayer else { return }
-
-        let validFacts = currentPlayerFacts.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        guard validFacts.count == 5 else {
-            errorMessage = "يجب كتابة 5 حقائق"
-            return
-        }
-
-        player.facts = currentPlayerFacts
-        player.isReady = true
-        currentPlayer = player
-
-        gameRoom?.updatePlayer(player)
-
-        for (index, factText) in validFacts.enumerated() {
-            storeFact(text: factText, index: index)
-        }
-
-        markPlayerFactsSubmitted()
-        firebaseManager.setPlayerReady(true)
-
-        print("✅ All 5 facts submitted successfully")
-
-        if isHost {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                self.checkIfAllPlayersSubmittedFacts()
-            }
-        }
-    }
-
-    // MARK: - Store Fact
-    private func storeFact(text: String, index: Int) {
-        guard let roomId = firebaseManager.currentRoom?.roomId,
-              let playerName = currentPlayer?.name else {
-            print("❌ Missing room or player info")
-            return
-        }
-
-        let factData: [String: Any] = [
-            "playerId": stablePlayerId,
-            "playerName": playerName,
-            "text": text,
-            "orderIndex": -1,
-            "createdAt": FieldValue.serverTimestamp(),
-            "isRevealed": false,
-            "votesReceived": 0
+        let roomId = "fact_\(number)"
+        let data: [String: Any] = [
+            "hostId":              currentPlayerId,
+            "gameType":            "fact",
+            "status":              "waiting",
+            "createdAt":           FieldValue.serverTimestamp(),
+            "currentFactDocId":    "",
+            "currentRoundIndex":   0,
+            "totalFacts":          0,
+            "factOrder":           [String](),
+            "currentPhase":        "lobby",
+            "roundStartedAt":      FieldValue.serverTimestamp()
         ]
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("facts")
-            .document()
-            .setData(factData) { error in
-                if let error = error {
-                    print("❌ Error storing fact: \(error.localizedDescription)")
-                } else {
-                    print("✅ Fact stored: \(text)")
+        db.collection("gameRooms").document(roomId).setData(data, merge: true) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                DispatchQueue.main.async { self.phase = .error("فشل إنشاء الغرفة: \(error.localizedDescription)") }
+                return
+            }
+            self.addSelfToRoom(roomId: roomId, isHost: true) {
+                DispatchQueue.main.async {
+                    self.room = FFRoom(
+                        roomId: roomId, roomNumber: number,
+                        hostId: self.currentPlayerId,
+                        currentFactDocId: "",
+                        currentRoundIndex: 0,
+                        totalFacts: 0,
+                        factOrder: []
+                    )
+                    self.phase = .lobby
+                    self.attachListeners(roomId: roomId)
                 }
             }
+        }
     }
 
-    // MARK: - Mark Player Facts Submitted
-    private func markPlayerFactsSubmitted() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+    // ─────────────────────────────────────────────
+    // MARK: - JOINER: Join Room
+    // ─────────────────────────────────────────────
+    func joinRoom(code: String) {
+        let trimmed = code.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { phase = .error("الرجاء إدخال رقم الغرفة"); return }
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("players")
-            .document(stablePlayerId)
-            .setData([
-                "hasSubmittedFacts": true,
-                "isReady": true
-            ], merge: true)
+        phase = .joiningRoom
+        didBeginVoting = false
+        let roomId = "fact_\(trimmed)"
+
+        db.collection("gameRooms").document(roomId).getDocument { [weak self] snapshot, error in
+            guard let self else { return }
+            if let error {
+                DispatchQueue.main.async { self.phase = .error("خطأ: \(error.localizedDescription)") }
+                return
+            }
+            guard let data = snapshot?.data() else {
+                DispatchQueue.main.async { self.phase = .error("الغرفة غير موجودة") }
+                return
+            }
+            let phaseStr = data["currentPhase"] as? String ?? ""
+            guard phaseStr == "lobby" else {
+                DispatchQueue.main.async { self.phase = .error("اللعبة بدأت بالفعل") }
+                return
+            }
+
+            self.addSelfToRoom(roomId: roomId, isHost: false) {
+                DispatchQueue.main.async {
+                    self.room = FFRoom(
+                        roomId: roomId,
+                        roomNumber: trimmed,
+                        hostId: data["hostId"] as? String ?? "",
+                        currentFactDocId: data["currentFactDocId"] as? String ?? "",
+                        currentRoundIndex: data["currentRoundIndex"] as? Int ?? 0,
+                        totalFacts: data["totalFacts"] as? Int ?? 0,
+                        factOrder: data["factOrder"] as? [String] ?? []
+                    )
+                    self.phase = .lobby
+                    self.attachListeners(roomId: roomId)
+                }
+            }
+        }
     }
 
-    // MARK: - Check If All Players Submitted Facts (Host Only)
-    func checkIfAllPlayersSubmittedFacts() {
-        guard isHost,
-              let roomId = firebaseManager.currentRoom?.roomId else {
-            print("⚠️ Not host or no room ID")
+    // ─────────────────────────────────────────────
+    // MARK: - LOBBY: Host starts writing phase
+    // ─────────────────────────────────────────────
+    func startWritingPhase() {
+        guard isHost, canStartWriting, let room else { return }
+        db.collection("gameRooms").document(room.roomId).updateData([
+            "currentPhase": "writing",
+            "status":       "playing"
+        ]) { error in
+            if let error { print("❌ startWritingPhase: \(error)") }
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - WRITING: Submit Facts
+    // ─────────────────────────────────────────────
+    func submitFacts(_ facts: [String]) {
+        guard let room else { return }
+
+        if let me = players.first(where: { $0.id == currentPlayerId }), me.hasSubmittedFacts {
+            print("⚠️ submitFacts: already submitted, ignoring")
             return
         }
 
-        print("🔍 Checking if all players submitted facts...")
+        let batch = db.batch()
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("players")
-            .getDocuments { [weak self] snapshot, error in
-                guard let self = self else { return }
+        for (i, text) in facts.prefix(FFGameConfig.factsPerPlayer).enumerated() {
+            let ref = db.collection("gameRooms").document(room.roomId)
+                .collection("facts").document("\(currentPlayerId)_\(i)")
+            batch.setData([
+                "authorId":   currentPlayerId,
+                "authorName": currentPlayerName,
+                "text":       text,
+                "orderIndex": -1,
+                "voterIds":   [String](),
+                "votes":      [String: Any]()
+            ], forDocument: ref)
+        }
 
-                if let error = error {
-                    print("❌ Error checking players: \(error.localizedDescription)")
+        let playerRef = db.collection("gameRooms").document(room.roomId)
+            .collection("players").document(currentPlayerId)
+        batch.setData(["hasSubmittedFacts": true, "isReady": true],
+                      forDocument: playerRef, merge: true)
+
+        batch.commit { error in
+            if let error { print("❌ submitFacts: \(error)") }
+            else { print("✅ Facts submitted") }
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - HOST: Begin Voting
+    // ─────────────────────────────────────────────
+    func beginVoting() {
+        guard let room, isHost, !didBeginVoting else { return }
+        didBeginVoting = true
+
+        db.collection("gameRooms").document(room.roomId)
+            .collection("facts").getDocuments { [weak self] snapshot, error in
+                guard let self, let docs = snapshot?.documents, !docs.isEmpty else {
+                    self?.didBeginVoting = false
                     return
                 }
 
-                guard let documents = snapshot?.documents else {
-                    print("❌ No player documents found")
-                    return
-                }
+                let shuffledIds = docs.map { $0.documentID }.shuffled()
+                let firstDocId  = shuffledIds[0]
 
-                var readyCount = 0
-                for doc in documents {
-                    let data = doc.data()
-                    let hasSubmitted = data["hasSubmittedFacts"] as? Bool ?? false
-                    if hasSubmitted { readyCount += 1 }
+                guard let firstDoc = docs.first(where: { $0.documentID == firstDocId }) else {
+                    self.didBeginVoting = false; return
                 }
+                let fd = firstDoc.data()
 
-                if readyCount == documents.count && documents.count > 0 {
-                    print("🎉 ALL PLAYERS READY - STARTING SHUFFLE!")
-                    DispatchQueue.main.async {
-                        self.shuffleAndPrepareVoting()
+                let batch = self.db.batch()
+                for (i, docId) in shuffledIds.enumerated() {
+                    if let doc = docs.first(where: { $0.documentID == docId }) {
+                        batch.updateData(["orderIndex": i], forDocument: doc.reference)
                     }
-                } else {
-                    print("⏳ Still waiting for \(documents.count - readyCount) player(s)")
                 }
-            }
-    }
-
-    // MARK: - Shuffle Facts and Prepare Voting (Host Only)
-    private func shuffleAndPrepareVoting() {
-        guard isHost,
-              let roomId = firebaseManager.currentRoom?.roomId else {
-            print("❌ Cannot shuffle - not host or no room")
-            return
-        }
-
-        if didStartShuffle || latestFactsShuffled || latestPhase == "voting" {
-            print("⚠️ Shuffle ignored (already started or already in voting). Phase=\(latestPhase) factsShuffled=\(latestFactsShuffled)")
-            return
-        }
-
-        didStartShuffle = true
-        print("🎲 Starting shuffle process...")
-
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("facts")
-            .getDocuments { [weak self] snapshot, error in
-                guard let self = self else { return }
-
-                if let error = error {
-                    print("❌ Error getting facts: \(error.localizedDescription)")
-                    self.didStartShuffle = false
-                    return
-                }
-
-                guard let documents = snapshot?.documents else {
-                    print("❌ No fact documents found")
-                    self.didStartShuffle = false
-                    return
-                }
-
-                let shuffledOrder = Array(0..<documents.count).shuffled()
-                let batch = self.firebaseManager.db.batch()
-
-                for (i, doc) in documents.enumerated() {
-                    batch.updateData(["orderIndex": shuffledOrder[i]], forDocument: doc.reference)
-                }
-
-                let roomRef = self.firebaseManager.db.collection("gameRooms").document(roomId)
+                let roomRef = self.db.collection("gameRooms").document(room.roomId)
                 batch.updateData([
-                    "factsShuffled": true,
-                    "currentFactIndex": 0,
-                    "currentPhase": "voting"
+                    "factOrder":              shuffledIds,
+                    "totalFacts":             shuffledIds.count,
+                    "currentRoundIndex":      0,
+                    "currentFactDocId":       firstDocId,
+                    "currentPhase":           "voting",
+                    "roundStartedAt":         FieldValue.serverTimestamp(),
+                    "currentFact.authorId":   fd["authorId"]   as? String ?? "",
+                    "currentFact.authorName": fd["authorName"] as? String ?? "",
+                    "currentFact.text":       fd["text"]       as? String ?? "",
+                    "currentFact.voterIds":   [String]()
                 ], forDocument: roomRef)
 
                 batch.commit { error in
-                    if let error = error {
-                        print("❌ Batch commit error: \(error.localizedDescription)")
-                        self.didStartShuffle = false
-                    } else {
-                        print("✅ SHUFFLE COMPLETE - Phase set to voting")
-                        self.latestFactsShuffled = true
-
-                        self.playersListener?.remove()
-                        self.playersListener = nil
-
-                        DispatchQueue.main.async {
-                            self.gameRoom?.currentPhase = .voting
-                            self.lastRevealFactDocId = nil
-                            self.loadCurrentFact()
-                        }
+                    if let error {
+                        print("❌ beginVoting batch: \(error)")
+                        self.didBeginVoting = false
                     }
                 }
             }
     }
 
-    // MARK: - Load Current Fact
-    func loadCurrentFact() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+    // ─────────────────────────────────────────────
+    // MARK: - VOTING: Cast Vote
+    // Records responseTimeMs for tiebreaker calculation.
+    // ─────────────────────────────────────────────
+    func castVote(forPlayerId playerId: String) {
+        guard let room, let fact = currentFact,
+              !currentPlayerHasVoted,
+              fact.authorId != currentPlayerId
+        else { return }
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .getDocument { [weak self] snapshot, error in
-                guard let self = self,
-                      let data = snapshot?.data(),
-                      let currentIndex = data["currentFactIndex"] as? Int else { return }
+        // Time elapsed since round started (use server timestamp for accuracy)
+        let responseTimeMs: Double
+        if let start = roundStartDate {
+            responseTimeMs = min(Date().timeIntervalSince(start) * 1000.0,
+                                 Double(FFGameConfig.votingSeconds * 1000))
+        } else {
+            responseTimeMs = Double(FFGameConfig.votingSeconds * 1000)
+        }
 
-                self.firebaseManager.db.collection("gameRooms")
-                    .document(roomId)
-                    .collection("facts")
-                    .whereField("orderIndex", isEqualTo: currentIndex)
-                    .getDocuments { [weak self] snapshot, error in
-                        guard let self = self,
-                              let document = snapshot?.documents.first else {
-                            print("❌ No fact found at index \(currentIndex)")
-                            return
-                        }
+        let isCorrect = (playerId == fact.authorId)
+        let factRef   = db.collection("gameRooms").document(room.roomId)
+                          .collection("facts").document(fact.id)
 
-                        let data = document.data()
-                        let docId = document.documentID
-                        let playerIdStr = data["playerId"] as? String ?? ""
-                        let playerName = data["playerName"] as? String ?? ""
-                        let text = data["text"] as? String ?? ""
-                        let isRevealed = data["isRevealed"] as? Bool ?? false
+        factRef.updateData([
+            "voterIds":                                FieldValue.arrayUnion([currentPlayerId]),
+            "votes.\(currentPlayerId).chosenId":       playerId,
+            "votes.\(currentPlayerId).isCorrect":      isCorrect,
+            "votes.\(currentPlayerId).responseTimeMs": responseTimeMs
+        ]) { error in
+            if let error { print("❌ castVote: \(error)") }
+        }
 
-                        DispatchQueue.main.async {
-                            self.currentFactDocId = docId
-                            self.currentFactPlayerId = playerIdStr
-
-                            let playerUuid = UUID(uuidString: playerIdStr) ?? UUID()
-
-                            self.currentDisplayFact = FunFact(
-                                id: UUID(),
-                                playerID: playerUuid,
-                                playerName: playerName,
-                                text: text,
-                                isRevealed: isRevealed
-                            )
-
-
-                            self.gameRoom?.currentFactIndex = currentIndex
-                            print("✅ Loaded fact: \(text)")
-                        }
-                    }
-            }
+        DispatchQueue.main.async {
+            self.selectedVoteId        = playerId == "__timeout__" ? nil : playerId
+            self.currentPlayerHasVoted = true
+        }
     }
 
-    // MARK: - Submit Vote
-    func submitVote(chosenPlayerID: UUID) {
-        guard let roomId = firebaseManager.currentRoom?.roomId,
-              let factDocId = currentFactDocId,
-              let currentPlayer = currentPlayer else {
-            print("❌ Missing data for vote submission")
-            return
-        }
+    // ─────────────────────────────────────────────
+    // MARK: - LOCAL TIMER: Voting countdown (10 sec)
+    // Each client runs its own smooth UI timer.
+    // At 0 → auto-submit timeout vote for non-voted players.
+    // ─────────────────────────────────────────────
+    func startVotingTimer(forFactId factId: String) {
+        guard factId != currentVotingFactId else { return }
+        currentVotingFactId = factId
+        stopVotingTimer()
+        votingSecondsLeft = FFGameConfig.votingSeconds
 
-        guard !currentPlayer.hasVoted else {
-            print("⚠️ Player already voted")
-            return
-        }
-
-        selectedVote = chosenPlayerID
-        let isCorrect = (chosenPlayerID.uuidString == currentFactPlayerId)
-
-        let voteData: [String: Any] = [
-            "voterId": stablePlayerId,
-            "factDocId": factDocId,
-            "chosenPlayerId": chosenPlayerID.uuidString,
-            "isCorrect": isCorrect,
-            "timestamp": FieldValue.serverTimestamp()
-        ]
-
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("votes")
-            .document(stablePlayerId)
-            .setData(voteData) { [weak self] error in
-                if let error = error {
-                    print("❌ Error submitting vote: \(error.localizedDescription)")
+        votingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if self.votingSecondsLeft > 0 {
+                    self.votingSecondsLeft -= 1
                 } else {
-                    print("✅ Vote submitted for: \(chosenPlayerID)")
-
-                    var updatedPlayer = currentPlayer
-                    updatedPlayer.hasVoted = true
-                    self?.currentPlayer = updatedPlayer
-
-                    self?.markPlayerVoted()
-                    self?.incrementFactVoteCount()
+                    self.stopVotingTimer()
+                    // Auto-submit timeout if player hasn't voted and isn't the author
+                    if !self.currentPlayerHasVoted,
+                       self.currentFact?.authorId != self.currentPlayerId {
+                        self.castVote(forPlayerId: "__timeout__")
+                    }
+                    // Host: force show answer even if not everyone voted
+                    if self.isHost && !self.didShowAnswer {
+                        self.showAnswer()
+                    }
                 }
             }
+        }
     }
 
-    // MARK: - Handle Time Up
-    func handleTimeUp() {
-        guard let roomId = firebaseManager.currentRoom?.roomId,
-              let factDocId = currentFactDocId,
-              var player = currentPlayer else {
+    func stopVotingTimer() {
+        votingTimer?.invalidate()
+        votingTimer = nil
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - LOCAL TIMER: Reveal countdown (4 sec)
+    // All clients show countdown. Only host fires nextFact at 0.
+    // ─────────────────────────────────────────────
+    func startRevealTimer() {
+        stopRevealTimer()
+        revealSecondsLeft = FFGameConfig.revealSeconds
+
+        revealTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if self.revealSecondsLeft > 0 {
+                    self.revealSecondsLeft -= 1
+                } else {
+                    self.stopRevealTimer()
+                    if self.isHost { self.nextFact() }
+                }
+            }
+        }
+    }
+
+    func stopRevealTimer() {
+        revealTimer?.invalidate()
+        revealTimer = nil
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - HOST: Show Answer
+    // ─────────────────────────────────────────────
+    func showAnswer() {
+        guard isHost, let room, !didShowAnswer else { return }
+        didShowAnswer = true
+        stopVotingTimer()
+
+        scoreCurrentFact {
+            self.db.collection("gameRooms").document(room.roomId)
+                .updateData(["currentPhase": "showingAnswer"]) { error in
+                    if let error { print("❌ showAnswer: \(error)") }
+                }
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - HOST: Advance to next fact
+    // ─────────────────────────────────────────────
+    func nextFact() {
+        guard let room, isHost else { return }
+        didShowAnswer = false
+        let nextIndex = currentRoundIndex + 1
+
+        if nextIndex >= totalFacts {
+            endGame()
             return
         }
 
-        if player.hasVoted || showingAnswer { return }
+        let nextDocId = room.factOrder[nextIndex]
 
-        player.hasVoted = true
-        currentPlayer = player
-        markPlayerVoted()
+        db.collection("gameRooms").document(room.roomId)
+            .collection("facts").document(nextDocId)
+            .getDocument { [weak self] snapshot, _ in
+                guard let self, let fd = snapshot?.data() else { return }
 
-        let timeoutVoteData: [String: Any] = [
-            "voterId": stablePlayerId,
-            "factDocId": factDocId,
-            "chosenPlayerId": "",
-            "isCorrect": false,
-            "timestamp": FieldValue.serverTimestamp(),
-            "didTimeout": true
-        ]
+                self.db.collection("gameRooms").document(room.roomId).updateData([
+                    "currentRoundIndex":      nextIndex,
+                    "currentFactDocId":       nextDocId,
+                    "currentPhase":           "voting",
+                    "roundStartedAt":         FieldValue.serverTimestamp(),
+                    "currentFact.authorId":   fd["authorId"]   as? String ?? "",
+                    "currentFact.authorName": fd["authorName"] as? String ?? "",
+                    "currentFact.text":       fd["text"]       as? String ?? "",
+                    "currentFact.voterIds":   [String]()
+                ]) { error in
+                    if let error { print("❌ nextFact: \(error)") }
+                }
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("votes")
-            .document(stablePlayerId)
-            .setData(timeoutVoteData, merge: true)
-
-        print("⏰ Time's up! Player didn't vote (timeout vote stored)")
+                self.attachFactsListener(roomId: room.roomId, factDocId: nextDocId)
+            }
     }
 
-    private func markPlayerVoted() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
-
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("players")
-            .document(stablePlayerId)
-            .setData(["hasVoted": true], merge: true)
+    // ─────────────────────────────────────────────
+    // MARK: - HOST: End Game
+    // ─────────────────────────────────────────────
+    func endGame() {
+        guard let room, isHost else { return }
+        db.collection("gameRooms").document(room.roomId).updateData([
+            "currentPhase": "results",
+            "status":       "finished"
+        ])
     }
 
-    private func incrementFactVoteCount() {
-        guard let roomId = firebaseManager.currentRoom?.roomId,
-              let docId = currentFactDocId else { return }
+    // ─────────────────────────────────────────────
+    // MARK: - Leave Room
+    // ─────────────────────────────────────────────
+    func leaveRoom() {
+        stopVotingTimer()
+        stopRevealTimer()
+        guard let room else { detachAllListeners(); phase = .idle; return }
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("facts")
-            .document(docId)
-            .updateData([
-                "votesReceived": FieldValue.increment(Int64(1))
-            ])
-    }
-
-    // MARK: - Reveal Answer (Host Only)
-    func revealAnswer() {
-        guard isHost,
-              let roomId = firebaseManager.currentRoom?.roomId,
-              let docId = currentFactDocId,
-              let playerName = currentDisplayFact?.playerName else { return }
-
-        let factRef = firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("facts")
-            .document(docId)
-
-        factRef.updateData(["isRevealed": true]) { [weak self] error in
-            if let error = error {
-                print("❌ Error revealing answer: \(error.localizedDescription)")
+        if isHost {
+            if room.status == "waiting" {
+                db.collection("gameRooms").document(room.roomId).delete()
             } else {
-                print("✅ Answer revealed: \(playerName)")
-                self?.updateRoomPhase(to: "showingAnswer")
-                self?.calculatePointsForCurrentFact()
-
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-                    self?.moveToNextFactOrResults()
-                }
+                db.collection("gameRooms").document(room.roomId)
+                    .collection("players").document(currentPlayerId).delete()
             }
+        } else {
+            db.collection("gameRooms").document(room.roomId)
+                .collection("players").document(currentPlayerId).delete()
+        }
+
+        detachAllListeners()
+        DispatchQueue.main.async {
+            self.room         = nil
+            self.players      = []
+            self.currentFact  = nil
+            self.finalResults = []
+            self.phase        = .idle
         }
     }
 
-    private func calculatePointsForCurrentFact() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+    func handleLeaveRoom() { leaveRoom() }
+    func copyRoomNumber()   { UIPasteboard.general.string = room?.roomNumber }
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("votes")
-            .whereField("isCorrect", isEqualTo: true)
-            .getDocuments { [weak self] snapshot, error in
-                guard let documents = snapshot?.documents else { return }
-                for doc in documents {
-                    let data = doc.data()
-                    let voterId = data["voterId"] as? String ?? ""
-                    self?.awardPoints(to: voterId, points: 1)
-                }
+    // ─────────────────────────────────────────────
+    // MARK: - Private: Add Self to Room
+    // ─────────────────────────────────────────────
+    private func addSelfToRoom(roomId: String, isHost: Bool, completion: @escaping () -> Void) {
+        let data: [String: Any] = [
+            "name":              currentPlayerName,
+            "score":             0,
+            "joinedAt":          FieldValue.serverTimestamp(),
+            "isHost":            isHost,
+            "isReady":           false,
+            "hasSubmittedFacts": false,
+            "avgResponseTime":   0.0,
+            "totalCorrectVotes": 0
+        ]
+        db.collection("gameRooms").document(roomId)
+            .collection("players").document(currentPlayerId)
+            .setData(data, merge: true) { error in
+                if let error { print("❌ addSelfToRoom: \(error)") }
+                completion()
             }
     }
 
-    private func awardPoints(to playerId: String, points: Int) {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+    // ─────────────────────────────────────────────
+    // MARK: - Private: Score current fact (host only)
+    // Awards +1 coin per correct vote.
+    // Updates avgResponseTime using incremental average (only for correct votes).
+    // Formula: newAvg = oldAvg + (newValue - oldAvg) / newCount
+    // ─────────────────────────────────────────────
+    private func scoreCurrentFact(completion: @escaping () -> Void) {
+        guard let room, isHost, !room.currentFactDocId.isEmpty else {
+            completion(); return
+        }
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("players")
-            .document(playerId)
-            .updateData([
-                "score": FieldValue.increment(Int64(points))
-            ]) { error in
-                if let error = error {
-                    print("❌ Error awarding points: \(error.localizedDescription)")
-                } else {
-                    DispatchQueue.main.async { [weak self] in
-                        if var player = self?.currentPlayer, player.deviceID == playerId {
-                            player.score += points
-                            self?.currentPlayer = player
-                        }
-                    }
-                }
-            }
-    }
+        let docId  = room.currentFactDocId
+        let roomId = room.roomId
 
-    private func moveToNextFactOrResults() {
-        guard isHost,
-              let roomId = firebaseManager.currentRoom?.roomId,
-              var room = gameRoom else { return }
+        db.collection("gameRooms").document(roomId)
+            .collection("facts").document(docId)
+            .getDocument { [weak self] snapshot, _ in
+                guard let self, let data = snapshot?.data() else { completion(); return }
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("facts")
-            .getDocuments { [weak self] snapshot, error in
-                guard let self = self,
-                      let totalFacts = snapshot?.documents.count else { return }
+                let votesMap = data["votes"] as? [String: [String: Any]] ?? [:]
+                guard !votesMap.isEmpty else { completion(); return }
 
-                if room.currentFactIndex < totalFacts - 1 {
-                    let nextIndex = room.currentFactIndex + 1
+                let voterIds = Array(votesMap.keys)
 
-                    self.clearVotes()
-                    self.resetPlayerVotedStatus()
+                // Fetch current player stats to compute incremental average
+                self.db.collection("gameRooms").document(roomId)
+                    .collection("players")
+                    .whereField(FieldPath.documentID(), in: voterIds)
+                    .getDocuments { [weak self] playersSnap, _ in
+                        guard let self else { completion(); return }
 
-                    self.firebaseManager.db.collection("gameRooms")
-                        .document(roomId)
-                        .updateData([
-                            "currentFactIndex": nextIndex,
-                            "currentPhase": "voting"
-                        ]) { error in
-                            if error == nil {
-                                DispatchQueue.main.async {
-                                    room.currentFactIndex = nextIndex
-                                    self.gameRoom = room
-                                    self.showingAnswer = false
-                                    self.selectedVote = nil
-                                    self.lastRevealFactDocId = nil
-                                    self.loadCurrentFact()
+                        let playerDocs = playersSnap?.documents ?? []
+                        let batch = self.db.batch()
+
+                        for (voterId, voteData) in votesMap {
+                            let isCorrect  = voteData["isCorrect"]      as? Bool   ?? false
+                            let responseMs = voteData["responseTimeMs"] as? Double
+                                            ?? Double(FFGameConfig.votingSeconds * 1000)
+                            let playerRef  = self.db.collection("gameRooms").document(roomId)
+                                               .collection("players").document(voterId)
+
+                            if isCorrect {
+                                batch.updateData(["score": FieldValue.increment(Int64(1))], forDocument: playerRef)
+
+                                if let playerDoc = playerDocs.first(where: { $0.documentID == voterId }) {
+                                    let pd       = playerDoc.data()
+                                    let oldAvg   = pd["avgResponseTime"]   as? Double ?? 0.0
+                                    let oldCount = pd["totalCorrectVotes"] as? Int    ?? 0
+                                    let newCount = oldCount + 1
+                                    let newAvg   = oldAvg + (responseMs - oldAvg) / Double(newCount)
+                                    batch.updateData([
+                                        "avgResponseTime":   newAvg,
+                                        "totalCorrectVotes": newCount
+                                    ], forDocument: playerRef)
                                 }
                             }
                         }
-                } else {
-                    self.finishGame()
-                }
+
+                        batch.commit { _ in completion() }
+                    }
             }
     }
 
-    private func clearVotes() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+    // ─────────────────────────────────────────────
+    // MARK: - Firebase Listeners
+    // ─────────────────────────────────────────────
+    private func attachListeners(roomId: String) {
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("votes")
-            .getDocuments { [weak self] snapshot, error in
-                guard let documents = snapshot?.documents else { return }
+        // ── 1. Room listener ──
+        roomListener = db.collection("gameRooms").document(roomId)
+            .addSnapshotListener { [weak self] snapshot, _ in
+                guard let self, let data = snapshot?.data() else { return }
 
-                let batch = self?.firebaseManager.db.batch()
-                for doc in documents { batch?.deleteDocument(doc.reference) }
-                batch?.commit()
-            }
-    }
+                let phaseStr   = data["currentPhase"]     as? String   ?? "lobby"
+                let factDocId  = data["currentFactDocId"]  as? String   ?? ""
+                let roundIndex = data["currentRoundIndex"] as? Int      ?? 0
+                let total      = data["totalFacts"]         as? Int      ?? 0
+                let factOrder  = data["factOrder"]          as? [String] ?? []
+                let statusStr  = data["status"]             as? String   ?? "waiting"
 
-    private func resetPlayerVotedStatus() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+                let startedAtDate: Date? = (data["roundStartedAt"] as? Timestamp)?.dateValue()
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("players")
-            .getDocuments { [weak self] snapshot, error in
-                guard let documents = snapshot?.documents else { return }
-
-                let batch = self?.firebaseManager.db.batch()
-                for doc in documents {
-                    batch?.setData(["hasVoted": false], forDocument: doc.reference, merge: true)
-                }
-                batch?.commit()
+                // Nested currentFact map
+                let factMap        = data["currentFact"]  as? [String: Any] ?? [:]
+                let factAuthorId   = factMap["authorId"]   as? String   ?? ""
+                let factAuthorName = factMap["authorName"] as? String   ?? ""
+                let factText       = factMap["text"]       as? String   ?? ""
+                let factVoterIds   = factMap["voterIds"]   as? [String] ?? []
 
                 DispatchQueue.main.async {
-                    if var player = self?.currentPlayer {
-                        player.hasVoted = false
-                        self?.currentPlayer = player
-                    }
-                }
-            }
-    }
+                    self.room?.currentFactDocId  = factDocId
+                    self.room?.currentRoundIndex = roundIndex
+                    self.room?.totalFacts        = total
+                    self.room?.factOrder         = factOrder
+                    self.room?.status            = statusStr
+                    self.room?.roundStartedAt    = startedAtDate
 
-    private func finishGame() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+                    self.currentRoundIndex = roundIndex
+                    self.totalFacts        = total
 
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .updateData([
-                "currentPhase": "results",
-                "status": "finished"
-            ]) { [weak self] error in
-                if error == nil {
-                    self?.loadFinalScores()
-                    self?.firebaseManager.endGame()
-                }
-            }
-    }
-
-    func loadFinalScores() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
-
-        firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("players")
-            .order(by: "score", descending: true)
-            .getDocuments { [weak self] snapshot, error in
-                guard let self = self,
-                      let documents = snapshot?.documents else { return }
-
-                var scores: [PlayerScore] = []
-                for (index, doc) in documents.enumerated() {
-                    let data = doc.data()
-                    let playerId = doc.documentID
-                    let name = data["name"] as? String ?? ""
-                    let score = data["score"] as? Int ?? 0
-
-                    let playerScore = PlayerScore(
-                        playerID: UUID(uuidString: playerId) ?? UUID(),
-                        playerName: name,
-                        score: score,
-                        rank: index + 1
-                    )
-                    scores.append(playerScore)
-                }
-
-                DispatchQueue.main.async {
-                    self.finalResults = scores
-                }
-            }
-    }
-
-    private func updateRoomPhase(to phase: String) {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
-        firebaseManager.db.collection("gameRooms").document(roomId).updateData(["currentPhase": phase])
-    }
-
-    // MARK: - HOST Voting Progression
-    private func setupVotingPlayersListenerIfNeeded(roomId: String) {
-        guard isHost else { return }
-
-        votingPlayersListener?.remove()
-        votingPlayersListener = nil
-
-        votingPlayersListener = firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("players")
-            .addSnapshotListener { [weak self] snapshot, error in
-                guard let self = self else { return }
-                guard let docs = snapshot?.documents else { return }
-
-                if self.latestPhase != "voting" { return }
-
-                let totalPlayers = docs.count
-                let votedPlayers = docs.filter { ($0.data()["hasVoted"] as? Bool) == true }.count
-
-                let currentFactId = self.currentFactDocId
-                if currentFactId != nil, currentFactId == self.lastRevealFactDocId {
-                    return
-                }
-
-                if totalPlayers > 0 && votedPlayers >= totalPlayers {
-                    self.lastRevealFactDocId = currentFactId
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        self.revealAnswer()
-                    }
-                }
-            }
-    }
-
-    // MARK: - ✅ Single Room Phase Listener (Fix stuck screens)
-    func startRoomPhaseListenerIfNeeded() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
-
-        if listeningRoomId == roomId, roomPhaseListener != nil {
-            return
-        }
-
-        listeningRoomId = roomId
-
-        roomPhaseListener?.remove()
-        roomPhaseListener = nil
-
-        roomPhaseListener = firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .addSnapshotListener { [weak self] snapshot, error in
-                guard let self = self,
-                      let data = snapshot?.data() else { return }
-
-                let phase = (data["currentPhase"] as? String) ?? ""
-                let shuffled = (data["factsShuffled"] as? Bool) ?? false
-
-                self.latestPhase = phase
-                self.latestFactsShuffled = shuffled
-
-                DispatchQueue.main.async {
-                    self.phaseString = phase
-
-                    if let idx = data["currentFactIndex"] as? Int {
-                        self.gameRoom?.currentFactIndex = idx
+                    // New fact arrived
+                    if !factDocId.isEmpty, factDocId != self.currentFact?.id {
+                        self.currentFact = FFFactCard(
+                            id:         factDocId,
+                            authorId:   factAuthorId,
+                            authorName: factAuthorName,
+                            text:       factText,
+                            voterIds:   factVoterIds
+                        )
+                        self.selectedVoteId        = nil
+                        self.currentPlayerHasVoted = false
+                        self.roundStartDate        = startedAtDate
+                        self.attachFactsListener(roomId: roomId, factDocId: factDocId)
                     }
 
-                    switch phase {
+                    switch phaseStr {
+                    case "lobby":
+                        if self.phase != .lobby { self.phase = .lobby }
+
+                    case "writing":
+                        if self.phase != .writing { self.phase = .writing }
+
                     case "voting":
                         self.showingAnswer = false
-                        self.selectedVote = nil
-                        if var p = self.currentPlayer { p.hasVoted = false; self.currentPlayer = p }
-                        self.lastRevealFactDocId = nil
-                        self.loadCurrentFact()
-                        self.setupVotingPlayersListenerIfNeeded(roomId: roomId)
-
-                        // ✅ global navigation trigger
-                        self.shouldNavigateToVoting = true
+                        self.didShowAnswer = false
+                        if self.phase != .voting { self.phase = .voting }
+                        // Start local 10-second countdown
+                        if let factId = self.currentFact?.id {
+                            self.roundStartDate = startedAtDate
+                            self.startVotingTimer(forFactId: factId)
+                        }
+                        if self.isHost && self.allVoted { self.showAnswer() }
 
                     case "showingAnswer":
                         self.showingAnswer = true
-                        self.loadCurrentFact()
+                        self.stopVotingTimer()
+                        if self.phase != .showingAnswer { self.phase = .showingAnswer }
+                        // 4-second reveal countdown; only host fires nextFact at 0
+                        self.startRevealTimer()
 
                     case "results":
-                        self.loadFinalScores()
-
-                    case "writingFacts":
-                        self.showingAnswer = false
-                        self.selectedVote = nil
-                        self.shouldNavigateToVoting = false
-
-                    default:
-                        break
-                    }
-                }
-            }
-
-        // Host watches players ONLY during writingFacts
-        if isHost {
-            playersListener?.remove()
-            playersListener = nil
-
-            playersListener = firebaseManager.db.collection("gameRooms")
-                .document(roomId)
-                .collection("players")
-                .addSnapshotListener { [weak self] snapshot, error in
-                    guard let self = self else { return }
-                    guard let documents = snapshot?.documents else { return }
-
-                    if self.latestPhase != "writingFacts" || self.latestFactsShuffled || self.didStartShuffle {
-                        return
-                    }
-
-                    let totalPlayers = documents.count
-                    let readyCount = documents.filter { ($0.data()["hasSubmittedFacts"] as? Bool) == true }.count
-
-                    if totalPlayers > 0 && readyCount == totalPlayers {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            self.shuffleAndPrepareVoting()
+                        if self.phase != .finished {
+                            self.phase = .finished
+                            self.loadFinalScores()
                         }
+
+                    default: break
                     }
                 }
-        }
-    }
+            }
 
-    // MARK: - Setup Game Listeners
-    func setupGameListeners() {
-        guard let roomId = firebaseManager.currentRoom?.roomId else { return }
+        // ── 2. Players listener ──
+        playersListener = db.collection("gameRooms").document(roomId)
+            .collection("players")
+            .addSnapshotListener { [weak self] snapshot, _ in
+                guard let self, let docs = snapshot?.documents else { return }
 
-        votesListener?.remove()
-        votesListener = nil
+                let updated: [FFPlayer] = docs.compactMap { doc in
+                    let d = doc.data()
+                    guard let name = d["name"] as? String else { return nil }
+                    return FFPlayer(
+                        id:                doc.documentID,
+                        name:              name,
+                        score:             d["score"]             as? Int    ?? 0,
+                        isHost:            d["isHost"]            as? Bool   ?? false,
+                        isReady:           d["isReady"]           as? Bool   ?? false,
+                        hasSubmittedFacts: d["hasSubmittedFacts"] as? Bool   ?? false,
+                        avgResponseTime:   d["avgResponseTime"]   as? Double ?? 0.0,
+                        totalCorrectVotes: d["totalCorrectVotes"] as? Int    ?? 0
+                    )
+                }
 
-        votesListener = firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("votes")
-            .addSnapshotListener { snapshot, error in
-                let count = snapshot?.documents.count ?? 0
-                print("📊 Votes received: \(count)")
+                DispatchQueue.main.async {
+                    self.players           = updated
+                    self.room?.playerCount = updated.count
+
+                    if self.isHost, self.phase == .writing, self.allSubmittedFacts {
+                        self.beginVoting()
+                    }
+                }
             }
     }
 
-    // MARK: - Handle Player Joined
-    private func handlePlayerJoined(_ player: GamePlayer) {
-        guard var room = gameRoom else { return }
-
-        if room.players.contains(where: { $0.deviceID == player.id }) {
-            return
-        }
-
-        let funFactPlayer = FunFactPlayer(
-            name: player.name,
-            deviceID: player.id,
-            isHost: player.isHost
-        )
-
-        let added = room.addPlayer(funFactPlayer)
-        if added { self.gameRoom = room }
-
-        if player.id == stablePlayerId {
-            DispatchQueue.main.async { self.isLoading = false }
-        }
-    }
-
-    private func handlePlayerLeft(_ player: GamePlayer) {
-        gameRoom?.players.removeAll { $0.deviceID == player.id }
-    }
-
-    private func handleGameStateChanged(_ state: GameState) {
-        print("📊 Game state: \(state.status.rawValue)")
-    }
-
-    private func handleRoomUpdated() {
-        syncPlayers()
-    }
-
-    // ✅ Host backup: actually starts voting
-    func manualStartVoting() {
-        guard isHost else { return }
-        print("🚨 Host FORCE starting voting")
-        shuffleAndPrepareVoting()
-    }
-
-    private func syncPlayers() {
-        guard var room = gameRoom else { return }
-
-        for firebasePlayer in firebaseManager.connectedPlayers {
-            if let index = room.players.firstIndex(where: { $0.deviceID == firebasePlayer.id }) {
-                room.players[index].isReady = firebasePlayer.isReady
-            }
-        }
-
-        gameRoom = room
-    }
-
-    // MARK: - Cleanup
-    func cleanup() {
+    // ── 3. Facts listener — re-attached per fact doc ──
+    private func attachFactsListener(roomId: String, factDocId: String) {
+        guard !factDocId.isEmpty else { return }
         factsListener?.remove()
-        votesListener?.remove()
-        roomPhaseListener?.remove()
-        playersListener?.remove()
-        votingPlayersListener?.remove()
+        factsListener = db.collection("gameRooms").document(roomId)
+            .collection("facts").document(factDocId)
+            .addSnapshotListener { [weak self] snapshot, _ in
+                guard let self, let data = snapshot?.data() else { return }
 
-        factsListener = nil
-        votesListener = nil
-        roomPhaseListener = nil
-        playersListener = nil
-        votingPlayersListener = nil
+                let voterIds = data["voterIds"] as? [String] ?? []
+                DispatchQueue.main.async {
+                    self.currentFact?.voterIds     = voterIds
+                    self.currentPlayerHasVoted     = voterIds.contains(self.currentPlayerId)
 
-        lastRevealFactDocId = nil
-        cancellables.removeAll()
-        listeningRoomId = nil
+                    if self.isHost,
+                       self.phase == .voting,
+                       self.allVoted {
+                        self.showAnswer()
+                    }
+                }
+            }
     }
 
-    // MARK: - Leave Room
-    func leaveRoom() {
-        cleanup()
-        firebaseManager.disconnect()
+    // ─────────────────────────────────────────────
+    // MARK: - Load Final Scores
+    // Sort: score DESC → avgResponseTime ASC (speed tiebreaker).
+    // Players with 0 correct votes rank last regardless of score edge cases.
+    // ─────────────────────────────────────────────
+    func loadFinalScores() {
+        guard let room else { return }
+        db.collection("gameRooms").document(room.roomId)
+            .collection("players")
+            .getDocuments { [weak self] snapshot, _ in
+                guard let self, let docs = snapshot?.documents else { return }
 
-        currentPlayer = nil
-        gameRoom = nil
-        currentPlayerFacts = Array(repeating: "", count: 5)
-        currentFactIndex = 0
-        selectedVote = nil
-        showingAnswer = false
-        finalResults = []
-        currentDisplayFact = nil
-        currentFactDocId = nil
-        currentFactPlayerId = nil
+                typealias Entry = (score: Int, avg: Double, id: String, name: String)
+                let unsorted: [Entry] = docs.map { doc in
+                    let d = doc.data()
+                    return (
+                        score: d["score"]           as? Int    ?? 0,
+                        avg:   d["avgResponseTime"] as? Double ?? 0.0,
+                        id:    doc.documentID,
+                        name:  d["name"]            as? String ?? ""
+                    )
+                }
 
-        didStartShuffle = false
-        latestFactsShuffled = false
-        latestPhase = ""
-        phaseString = ""
-        shouldNavigateToVoting = false
+                // Higher score wins. Equal score → lower avgResponseTime wins.
+                // avg == 0 means no correct answers → rank after everyone who has correct answers.
+                let sorted = unsorted.sorted { a, b in
+                    if a.score != b.score { return a.score > b.score }
+                    // Both have no correct votes — treat as equal
+                    if a.avg == 0 && b.avg == 0 { return false }
+                    // a has no correct votes → b ranks higher
+                    if a.avg == 0 { return false }
+                    // b has no correct votes → a ranks higher
+                    if b.avg == 0 { return true }
+                    // Both have correct votes → faster wins
+                    return a.avg < b.avg
+                }
+
+                let scores = sorted.enumerated().map { idx, e in
+                    FFPlayerScore(
+                        id:              e.id,
+                        name:            e.name,
+                        score:           e.score,
+                        avgResponseTime: e.avg,
+                        rank:            idx + 1
+                    )
+                }
+
+                DispatchQueue.main.async { self.finalResults = scores }
+
+                // ── Persist earned coins + stats to each player's global /players profile ──
+                // coins += score earned this game, totalGames += 1, wins += 1 for rank-1 player
+                let batch = self.db.batch()
+                for (idx, entry) in sorted.enumerated() {
+                    let profileRef = self.db.collection("players").document(entry.id)
+                    var update: [String: Any] = [
+                        "coins":      FieldValue.increment(Int64(entry.score)),
+                        "totalGames": FieldValue.increment(Int64(1))
+                    ]
+                    if idx == 0 { update["wins"] = FieldValue.increment(Int64(1)) }
+                    batch.setData(update, forDocument: profileRef, merge: true)
+                }
+                batch.commit { error in
+                    if let error { print("❌ persist coins: \(error)") }
+                    else { print("✅ Coins saved to player profiles") }
+                }
+            }
     }
 
-    deinit { cleanup() }
+    // ─────────────────────────────────────────────
+    // MARK: - Cleanup
+    // ─────────────────────────────────────────────
+    private func detachAllListeners() {
+        roomListener?.remove();    roomListener    = nil
+        playersListener?.remove(); playersListener = nil
+        factsListener?.remove();   factsListener   = nil
+    }
+
+    deinit {
+        stopVotingTimer()
+        stopRevealTimer()
+        detachAllListeners()
+    }
 }

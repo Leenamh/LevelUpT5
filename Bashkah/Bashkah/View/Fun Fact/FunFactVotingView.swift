@@ -1,407 +1,308 @@
 //
 //  FunFactVotingView.swift
-//  Bashkah - Fun Fact Game
+//  Bashkah
 //
-//  Updated with 5-second timer and coins - 15/02/2026
+//  - 10-second voting timer ring (per fact)
+//  - Answer reveal for 4 seconds with countdown, then auto-advance
+//  - Leaderboard shows speed badge for tiebreaker winner
 //
 
 import SwiftUI
 
 struct FunFactVotingView: View {
-    @ObservedObject var viewModel: FunFactViewModel
-    @State private var navigateToWinners = false
-    @State private var cardScale: CGFloat = 0.9
-    @State private var totalFactsCount: Int = 0
-    @State private var timeRemaining: Int = 5
-    @State private var timerActive: Bool = false
-    @State private var voteTimer: Timer? = nil
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var vm: FunFactViewModel
+    var onExitToRoot: (() -> Void)? = nil
 
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [
-                    Color("Background"),
-                    Color("Orange").opacity(0.05)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
+                colors: [Color("Background"), Color("Background").opacity(0.95)],
+                startPoint: .top, endPoint: .bottom
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                headerView
-
-                if timerActive && !viewModel.showingAnswer {
-                    timerView
-                }
-
-                Spacer().frame(height: 15)
-                funFactCardView
-
-                if viewModel.showingAnswer {
-                    answerSection
-                }
-
-                Spacer()
-
-                if !viewModel.showingAnswer {
-                    playerButtonsView
-                }
-
-                Spacer().frame(height: 50)
+            switch vm.phase {
+            case .finished: finishedContent
+            default:        votingContent
             }
         }
         .navigationBarBackButtonHidden(true)
-        .navigationDestination(isPresented: $navigateToWinners) {
-            FunFactWinnersView(viewModel: viewModel)
-        }
+    }
 
-        // ✅ Trigger 1: phase -> results
-        .onChange(of: viewModel.gameRoom?.currentPhase) { newPhase in
-            guard let newPhase = newPhase else { return }
+    // ─────────────────────────────────────────────
+    // MARK: - Voting Content
+    // ─────────────────────────────────────────────
+    private var votingContent: some View {
+        VStack(spacing: 0) {
+            topBar
+            Spacer().frame(height: 12)
+            factCardView
+            Spacer().frame(height: 12)
 
-            if newPhase == .results {
-                stopTimer()
-                navigateToWinners = true
-            } else if newPhase == .voting {
-                resetTimer()
+            if vm.showingAnswer {
+                answerRevealSection
+                Spacer()
+            } else {
+                timerRingView
+                    .padding(.vertical, 6)
+                Spacer()
+                playerButtonsView
+                Spacer().frame(height: 40)
             }
-        }
-
-        // ✅ Trigger 2 (IMPORTANT): room status -> finished
-        // Because your logs show "status: finished" happens even when phase doesn't.
-        .onChange(of: viewModel.firebaseManager.currentRoom?.status) { newStatus in
-            guard let newStatus = newStatus else { return }
-            if newStatus == .finished {
-                stopTimer()
-                navigateToWinners = true
-            }
-        }
-
-        // ✅ If host reveals answer, stop timer
-        .onChange(of: viewModel.showingAnswer) { showing in
-            if showing { stopTimer() }
-        }
-
-        // ✅ When fact changes, reset timer (if still voting)
-        .onChange(of: viewModel.currentFactDocId) { _ in
-            if viewModel.gameRoom?.currentPhase == .voting && !viewModel.showingAnswer {
-                resetTimer()
-            }
-        }
-
-        .onAppear {
-            withAnimation(.spring(response: 0.6, dampingFraction: 0.7)) {
-                cardScale = 1.0
-            }
-
-            // ✅ Fallback: if the view appears after game already finished
-            if viewModel.firebaseManager.currentRoom?.status == .finished {
-                stopTimer()
-                navigateToWinners = true
-                return
-            }
-
-            if viewModel.currentDisplayFact == nil {
-                viewModel.loadCurrentFact()
-            }
-
-            loadTotalFactsCount()
-            resetTimer()
-        }
-        .onDisappear {
-            stopTimer()
         }
     }
 
-    // MARK: - Header View
-    private var headerView: some View {
+    // ─────────────────────────────────────────────
+    // MARK: - Timer Ring (10 sec countdown)
+    // ─────────────────────────────────────────────
+    private var timerRingView: some View {
+        let total    = Double(FFGameConfig.votingSeconds)
+        let left     = Double(vm.votingSecondsLeft)
+        let progress = left / total
+        let isUrgent = vm.votingSecondsLeft <= 3
+
+        return ZStack {
+            Circle()
+                .stroke(Color("Orange").opacity(0.15), lineWidth: 5)
+                .frame(width: 60, height: 60)
+
+            Circle()
+                .trim(from: 0, to: progress)
+                .stroke(
+                    isUrgent ? Color.red : Color("Orange"),
+                    style: StrokeStyle(lineWidth: 5, lineCap: .round)
+                )
+                .rotationEffect(.degrees(-90))
+                .animation(.linear(duration: 1), value: vm.votingSecondsLeft)
+                .frame(width: 60, height: 60)
+
+            Text("\(vm.votingSecondsLeft)")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(isUrgent ? .red : Color("Orange"))
+                .animation(.none, value: vm.votingSecondsLeft)
+        }
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - Top Bar
+    // ─────────────────────────────────────────────
+    private var topBar: some View {
         HStack {
-            HStack(spacing: 8) {
-                ZStack {
-                    Circle()
-                        .fill(Color.yellow.opacity(0.2))
-                        .frame(width: 50, height: 50)
-
+            // My score
+            if let me = vm.players.first(where: { $0.id == vm.currentPlayerId }) {
+                HStack(spacing: 6) {
                     Image(systemName: "bitcoinsign.circle.fill")
-                        .font(.system(size: 26))
-                        .foregroundColor(.yellow)
+                        .font(.system(size: 16)).foregroundColor(.yellow)
+                    Text("\(me.score)")
+                        .font(.system(size: 16, weight: .bold)).foregroundColor(.black)
                 }
-
-                Text("\(viewModel.currentPlayer?.score ?? 0)")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundColor(.black)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(Capsule().fill(Color.yellow.opacity(0.12)))
             }
 
             Spacer()
 
-            Button(action: {
-                viewModel.showExitAlert = true
-            }) {
+            // Round counter
+            if vm.totalFacts > 0 {
+                Text("\(vm.currentRoundIndex + 1)/\(vm.totalFacts)")
+                    .font(.system(size: 15, weight: .bold)).foregroundColor(Color("Orange"))
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(Capsule().fill(Color("Orange").opacity(0.12)))
+            }
+
+            Spacer()
+
+            Button { vm.showExitAlert = true } label: {
                 ZStack {
                     Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.red.opacity(0.3), Color.red.opacity(0.1)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(LinearGradient(
+                            colors: [Color.red.opacity(0.25), Color.red.opacity(0.1)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ))
                         .frame(width: 44, height: 44)
-
                     Image(systemName: "rectangle.portrait.and.arrow.right")
                         .foregroundColor(.red)
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.system(size: 18, weight: .bold))
                 }
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 50)
-        .alert("خروج من الغرفة", isPresented: $viewModel.showExitAlert) {
-            Button("إلغاء", role: .cancel) { }
+        .environment(\.layoutDirection, .leftToRight)
+        .padding(.top, 50).padding(.horizontal, 20)
+        .alert("خروج من الغرفة", isPresented: $vm.showExitAlert) {
+            Button("إلغاء", role: .cancel) {}
             Button("خروج", role: .destructive) {
-                viewModel.handleLeaveRoom()
-                dismiss()
+                if let exit = onExitToRoot { exit() } else { vm.handleLeaveRoom(); dismiss() }
             }
         } message: {
             Text("هل أنت متأكد من الخروج من الغرفة؟")
         }
     }
 
-    // MARK: - Timer View
-    private var timerView: some View {
-        ZStack {
-            Circle()
-                .stroke(Color.gray.opacity(0.2), lineWidth: 8)
-                .frame(width: 80, height: 80)
-
-            Circle()
-                .trim(from: 0, to: CGFloat(timeRemaining) / 5.0)
-                .stroke(
-                    timeRemaining <= 2 ? Color.red : Color("Orange"),
-                    style: StrokeStyle(lineWidth: 8, lineCap: .round)
-                )
-                .frame(width: 80, height: 80)
-                .rotationEffect(.degrees(-90))
-                .animation(.linear(duration: 1), value: timeRemaining)
-
-            VStack(spacing: 2) {
-                Text("\(timeRemaining)")
-                    .font(.system(size: 32, weight: .bold))
-                    .foregroundColor(timeRemaining <= 2 ? .red : Color("Orange"))
-
-                Text("ثانية")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.gray)
-            }
-        }
-        .padding(.top, 10)
-    }
-
-    // MARK: - Timer Logic
-    private func resetTimer() {
-        stopTimer()
-        timeRemaining = 5
-        timerActive = true
-
-        voteTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-            if !timerActive || viewModel.showingAnswer {
-                stopTimer()
-                return
-            }
-
-            if timeRemaining > 0 {
-                timeRemaining -= 1
-            } else {
-                stopTimer()
-                if viewModel.currentPlayer?.hasVoted == false && !viewModel.showingAnswer {
-                    viewModel.handleTimeUp()
-                }
-            }
-        }
-    }
-
-    private func stopTimer() {
-        timerActive = false
-        voteTimer?.invalidate()
-        voteTimer = nil
-    }
-
-    // MARK: - Fun Fact Card View
-    private var funFactCardView: some View {
+    // ─────────────────────────────────────────────
+    // MARK: - Fact Card
+    // ─────────────────────────────────────────────
+    private var factCardView: some View {
         ZStack {
             Image("FactBack1")
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 360)
+                .resizable().aspectRatio(contentMode: .fit)
+                .frame(width: 300)
                 .shadow(color: Color("Orange").opacity(0.3), radius: 15, x: 0, y: 10)
 
             VStack(spacing: 0) {
-                Spacer().frame(height: 100)
+                Spacer().frame(height: 80)
 
-                if let currentFact = viewModel.currentDisplayFact {
-                    Text(currentFact.text)
-                        .font(.system(size: 18, weight: .medium))
+                if let fact = vm.currentFact {
+                    Text(fact.text)
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundColor(.black)
                         .multilineTextAlignment(.center)
-                        .frame(height: 280)
                         .padding(.horizontal, 50)
+                        .frame(height: 220)
                 } else {
-                    ProgressView()
-                        .tint(Color("Orange"))
-                        .frame(height: 280)
+                    ProgressView().tint(Color("Orange")).frame(height: 220)
                 }
 
-                Spacer().frame(height: 20)
-
-                if let room = viewModel.gameRoom {
-                    Text("\(room.currentFactIndex + 1) / \(totalFactsCount)")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundColor(.gray)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.white.opacity(0.8)))
-                }
-
-                Spacer().frame(height: 50)
+                Spacer().frame(height: 40)
             }
         }
-        .scaleEffect(cardScale)
     }
 
-    private func loadTotalFactsCount() {
-        guard let roomId = viewModel.firebaseManager.currentRoom?.roomId else { return }
+    // ─────────────────────────────────────────────
+    // MARK: - Answer Reveal Section
+    // Shows author + result + 4-second auto-advance countdown
+    // ─────────────────────────────────────────────
+    private var answerRevealSection: some View {
+        VStack(spacing: 14) {
+            if let fact = vm.currentFact {
 
-        viewModel.firebaseManager.db.collection("gameRooms")
-            .document(roomId)
-            .collection("facts")
-            .getDocuments { snapshot, _ in
-                if let count = snapshot?.documents.count {
-                    DispatchQueue.main.async {
-                        self.totalFactsCount = count
-                    }
-                }
-            }
-    }
-
-    // MARK: - Answer Section
-    private var answerSection: some View {
-        VStack(spacing: 15) {
-            if let currentFact = viewModel.currentDisplayFact {
+                // Author reveal card
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(Color("Orange"))
-                        .font(.system(size: 24))
+                        .foregroundColor(Color("Orange")).font(.system(size: 24))
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("الإجابة الصحيحة:")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.gray)
-
-                        Text(currentFact.playerName)
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundColor(Color("Orange"))
+                            .font(.system(size: 13, weight: .medium)).foregroundColor(.gray)
+                        Text(fact.authorName)
+                            .font(.system(size: 20, weight: .bold)).foregroundColor(Color("Orange"))
                     }
+                    Spacer()
                 }
                 .padding()
                 .frame(maxWidth: .infinity)
                 .background(
-                    RoundedRectangle(cornerRadius: 20)
+                    RoundedRectangle(cornerRadius: 18)
                         .fill(Color.white)
                         .shadow(color: Color("Orange").opacity(0.2), radius: 10, x: 0, y: 5)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20)
-                        .stroke(
-                            LinearGradient(
-                                colors: [Color("Orange"), Color("Orange").opacity(0.6)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            ),
-                            lineWidth: 2
-                        )
-                )
-                .padding(.horizontal, 40)
+                .overlay(RoundedRectangle(cornerRadius: 18)
+                    .stroke(Color("Orange").opacity(0.4), lineWidth: 1.5))
+                .padding(.horizontal, 30)
 
-                if let selectedVote = viewModel.selectedVote,
-                   selectedVote.uuidString == (viewModel.currentFactPlayerId ?? "") {
+                // Player's result
+                if let voteId = vm.selectedVoteId {
                     HStack(spacing: 8) {
-                        Image(systemName: "bitcoinsign.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundColor(.yellow)
-
-                        Text("+1 عملة")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundColor(.green)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(Capsule().fill(Color.green.opacity(0.1)))
-                    .transition(.scale.combined(with: .opacity))
-                } else if viewModel.currentPlayer?.hasVoted == true {
-                    HStack(spacing: 8) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundColor(.red)
-
-                        Text("إجابة خاطئة")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundColor(.red)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(Capsule().fill(Color.red.opacity(0.1)))
-                    .transition(.scale.combined(with: .opacity))
-                }
-            }
-        }
-        .padding(.top, 10)
-    }
-
-    // MARK: - Player Buttons View
-    private var playerButtonsView: some View {
-        let players = viewModel.firebaseManager.connectedPlayers
-        let correctPlayerId = viewModel.currentFactPlayerId ?? ""
-
-        return VStack(spacing: 12) {
-            ForEach(0..<(players.count + 1) / 2, id: \.self) { row in
-                HStack(spacing: 12) {
-                    let startIndex = row * 2
-
-                    if startIndex < players.count {
-                        AnimatedVoteButton(
-                            playerName: players[startIndex].name,
-                            playerId: players[startIndex].id,
-                            isSelected: viewModel.selectedVote?.uuidString == players[startIndex].id,
-                            isCorrect: correctPlayerId == players[startIndex].id,
-                            showAnswer: viewModel.showingAnswer,
-                            canVote: viewModel.currentPlayer?.hasVoted == false && timeRemaining > 0
-                        ) {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) {
-                                if let uuid = UUID(uuidString: players[startIndex].id) {
-                                    viewModel.submitVote(chosenPlayerID: uuid)
-                                    stopTimer()
-                                }
-                            }
+                        if voteId == fact.authorId {
+                            Image(systemName: "bitcoinsign.circle.fill").foregroundColor(.yellow)
+                            Text("+1 نقطة")
+                                .font(.system(size: 18, weight: .bold)).foregroundColor(.green)
+                        } else {
+                            Image(systemName: "xmark.circle.fill").foregroundColor(.red)
+                            Text("إجابة خاطئة")
+                                .font(.system(size: 18, weight: .bold)).foregroundColor(.red)
                         }
                     }
+                    .padding(.horizontal, 20).padding(.vertical, 8)
+                    .background(Capsule().fill(
+                        voteId == fact.authorId
+                            ? Color.green.opacity(0.1)
+                            : Color.red.opacity(0.1)
+                    ))
+                } else if fact.authorId == vm.currentPlayerId {
+                    Text("هذه حقيقتك! 🎉")
+                        .font(.system(size: 15)).foregroundColor(.gray)
+                } else {
+                    // Timeout — no vote submitted
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock.fill").foregroundColor(.orange)
+                        Text("انتهى الوقت")
+                            .font(.system(size: 15, weight: .medium)).foregroundColor(.orange)
+                    }
+                }
+            }
 
-                    if startIndex + 1 < players.count {
-                        AnimatedVoteButton(
-                            playerName: players[startIndex + 1].name,
-                            playerId: players[startIndex + 1].id,
-                            isSelected: viewModel.selectedVote?.uuidString == players[startIndex + 1].id,
-                            isCorrect: correctPlayerId == players[startIndex + 1].id,
-                            showAnswer: viewModel.showingAnswer,
-                            canVote: viewModel.currentPlayer?.hasVoted == false && timeRemaining > 0
-                        ) {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) {
-                                if let uuid = UUID(uuidString: players[startIndex + 1].id) {
-                                    viewModel.submitVote(chosenPlayerID: uuid)
-                                    stopTimer()
-                                }
-                            }
+            // Auto-advance countdown pill
+            autoAdvancePill
+        }
+        .padding(.top, 8)
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - Auto-Advance Countdown Pill (4 sec)
+    // ─────────────────────────────────────────────
+    private var autoAdvancePill: some View {
+        let isLast = vm.currentRoundIndex + 1 >= vm.totalFacts
+
+        return HStack(spacing: 8) {
+            // Mini ring
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(0.4), lineWidth: 2)
+                    .frame(width: 24, height: 24)
+                Circle()
+                    .trim(from: 0, to: Double(vm.revealSecondsLeft) / Double(FFGameConfig.revealSeconds))
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 1), value: vm.revealSecondsLeft)
+                    .frame(width: 24, height: 24)
+                Text("\(vm.revealSecondsLeft)")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(.white)
+                    .animation(.none, value: vm.revealSecondsLeft)
+            }
+
+            Text(isLast ? "النتائج النهائية" : "السؤال التالي")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .background(
+            Capsule()
+                .fill(LinearGradient(
+                    colors: [Color("Orange"), Color("Orange").opacity(0.8)],
+                    startPoint: .leading, endPoint: .trailing
+                ))
+        )
+        .shadow(color: Color("Orange").opacity(0.4), radius: 8, x: 0, y: 4)
+    }
+
+    // ─────────────────────────────────────────────
+    // MARK: - Player Vote Buttons
+    // ─────────────────────────────────────────────
+    private var playerButtonsView: some View {
+        let players   = vm.players
+        let correctId = vm.currentFact?.authorId ?? ""
+        let isAuthor  = vm.currentFact?.authorId == vm.currentPlayerId
+        let canVote   = !vm.currentPlayerHasVoted && !isAuthor
+
+        return VStack(spacing: 12) {
+            if isAuthor {
+                Text("هذه حقيقتك — انتظر تصويت الآخرين")
+                    .font(.system(size: 14)).foregroundColor(.gray)
+            } else if vm.currentPlayerHasVoted {
+                Text("✓ تم التصويت — في انتظار بقية اللاعبين")
+                    .font(.system(size: 14)).foregroundColor(.gray)
+            } else {
+                ForEach(0..<(players.count + 1) / 2, id: \.self) { row in
+                    HStack(spacing: 12) {
+                        let i1 = row * 2
+                        let i2 = i1 + 1
+                        if i1 < players.count {
+                            voteButton(player: players[i1], correctId: correctId, canVote: canVote)
+                        }
+                        if i2 < players.count {
+                            voteButton(player: players[i2], correctId: correctId, canVote: canVote)
                         }
                     }
                 }
@@ -409,95 +310,157 @@ struct FunFactVotingView: View {
         }
         .padding(.horizontal, 30)
     }
-}
 
-// MARK: - Animated Vote Button
-struct AnimatedVoteButton: View {
-    let playerName: String
-    let playerId: String
-    let isSelected: Bool
-    let isCorrect: Bool
-    let showAnswer: Bool
-    let canVote: Bool
-    let action: () -> Void
+    private func voteButton(player: FFPlayer, correctId: String, canVote: Bool) -> some View {
+        let isSelected  = vm.selectedVoteId == player.id
+        let showCorrect = vm.showingAnswer && player.id == correctId
 
-    @State private var scale: CGFloat = 1.0
+        return Button {
+            guard canVote else { return }
+            vm.castVote(forPlayerId: player.id)
+        } label: {
+            HStack(spacing: 8) {
+                Text(player.name)
+                    .font(.system(size: 17, weight: .bold)).foregroundColor(.white)
+                if showCorrect {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.white).font(.system(size: 18))
+                }
+            }
+            .frame(width: 150, height: 52)
+            .background(
+                RoundedRectangle(cornerRadius: 26)
+                    .fill(showCorrect
+                          ? LinearGradient(colors: [Color("Orange"), Color("Orange").opacity(0.8)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                          : isSelected
+                          ? LinearGradient(colors: [Color("Orange").opacity(0.7), Color("Orange").opacity(0.5)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                          : LinearGradient(colors: [Color.gray.opacity(0.45), Color.gray.opacity(0.3)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing))
+            )
+            .shadow(color: showCorrect ? Color("Orange").opacity(0.4) : Color.gray.opacity(0.2),
+                    radius: 8, x: 0, y: 4)
+        }
+        .disabled(!canVote)
+    }
 
-    var buttonGradient: LinearGradient {
-        if showAnswer && isCorrect {
-            return LinearGradient(
-                colors: [Color("Orange"), Color("Orange").opacity(0.8)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        } else if isSelected && !showAnswer {
-            return LinearGradient(
-                colors: [Color("Orange").opacity(0.7), Color("Orange").opacity(0.5)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        } else if !showAnswer {
-            return LinearGradient(
-                colors: [Color.gray.opacity(0.4), Color.gray.opacity(0.3)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        } else {
-            return LinearGradient(
-                colors: [Color.gray.opacity(0.3), Color.gray.opacity(0.2)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+    // ─────────────────────────────────────────────
+    // MARK: - Finished Content (Leaderboard)
+    // ─────────────────────────────────────────────
+    private var finishedContent: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                Spacer().frame(height: 60)
+
+                if let winner = vm.finalResults.first {
+                    VStack(spacing: 10) {
+                        Text("🏆").font(.system(size: 70))
+                        Text("الفائز!")
+                            .font(.system(size: 18, weight: .medium)).foregroundColor(.gray)
+                        Text(winner.name)
+                            .font(.system(size: 32, weight: .bold)).foregroundColor(Color("Orange"))
+                    }
+                    .padding(.bottom, 10)
+                } else {
+                    Text("🎉").font(.system(size: 60))
+                    Text("انتهت اللعبة!")
+                        .font(.system(size: 28, weight: .bold)).foregroundColor(.black)
+                }
+
+                Text("الترتيب النهائي")
+                    .font(.system(size: 15, weight: .medium)).foregroundColor(.gray)
+
+                // Check if tiebreaker was applied (two players with same score at top)
+                let tiebreaker = vm.finalResults.count >= 2
+                    && vm.finalResults[0].score == vm.finalResults[1].score
+
+                if tiebreaker {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.fill").foregroundColor(Color("Orange"))
+                        Text("تم ترتيب التعادل حسب السرعة")
+                            .font(.system(size: 12, weight: .medium)).foregroundColor(.gray)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 6)
+                    .background(Capsule().fill(Color("Orange").opacity(0.08)))
+                }
+
+                VStack(spacing: 10) {
+                    ForEach(vm.finalResults) { entry in
+                        leaderboardRow(entry: entry)
+                    }
+                }
+                .padding(.horizontal, 24).padding(.top, 4)
+
+                Spacer().frame(height: 20)
+
+                Button {
+                    if let exit = onExitToRoot { exit() } else { vm.leaveRoom(); dismiss() }
+                } label: {
+                    ZStack {
+                        LinearGradient(
+                            colors: [Color("Orange"), Color("Orange").opacity(0.8)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                        .frame(width: 280, height: 56).cornerRadius(28)
+                        .shadow(color: Color("Orange").opacity(0.4), radius: 12, x: 0, y: 6)
+
+                        Text("العودة للرئيسية")
+                            .font(.system(size: 18, weight: .bold)).foregroundColor(.white)
+                    }
+                }
+                .padding(.bottom, 60)
+            }
         }
     }
 
-    var body: some View {
-        Button(action: {
-            if canVote && !showAnswer {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) {
-                    scale = 0.95
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) {
-                        scale = 1.0
-                    }
-                    action()
-                }
-            }
-        }) {
-            HStack(spacing: 8) {
-                Text(playerName)
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundColor(.white)
+    // MARK: - Leaderboard Row
+    private func leaderboardRow(entry: FFPlayerScore) -> some View {
+        let rank = entry.rank
+        // Show speed badge only when tiebreaker could matter
+        // (player has correct votes and is in top positions)
+        let showSpeedBadge = entry.avgResponseTime > 0 && rank <= 3
 
-                if showAnswer && isCorrect {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.white)
-                        .font(.system(size: 18))
+        return HStack(spacing: 14) {
+            Text(rank == 1 ? "🥇" : rank == 2 ? "🥈" : rank == 3 ? "🥉" : "\(rank)")
+                .font(.system(size: rank <= 3 ? 26 : 16, weight: .bold))
+                .frame(width: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.name)
+                    .font(.system(size: 16, weight: .semibold)).foregroundColor(.black)
+
+                if showSpeedBadge {
+                    let avgSec = entry.avgResponseTime / 1000.0
+                    HStack(spacing: 3) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 9)).foregroundColor(Color("Orange"))
+                        Text(String(format: "متوسط %.1f ث", avgSec))
+                            .font(.system(size: 10)).foregroundColor(.gray)
+                    }
                 }
             }
-            .frame(width: 160, height: 52)
-            .background(buttonGradient)
-            .cornerRadius(26)
-            .shadow(
-                color: (showAnswer && isCorrect ? Color("Orange") : Color.gray).opacity(0.3),
-                radius: 8,
-                x: 0,
-                y: 4
-            )
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Text("\(entry.score)")
+                    .font(.system(size: 17, weight: .bold)).foregroundColor(Color("Orange"))
+                Text("نقطة")
+                    .font(.system(size: 13)).foregroundColor(.gray)
+            }
         }
-        .scaleEffect(scale)
-        .disabled(!canVote || showAnswer)
+        .padding(.horizontal, 20).padding(.vertical, 14)
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(rank == 1 ? Color("Orange").opacity(0.12) : Color.white.opacity(0.7))
+                .shadow(color: .black.opacity(0.05), radius: 4)
+        )
     }
 }
 
 #Preview {
     NavigationStack {
-        FunFactVotingView(viewModel: {
-            let vm = FunFactViewModel()
-            vm.currentPlayer = FunFactPlayer(name: "حنين", deviceID: "test", isHost: true)
-            vm.gameRoom = FunFactRoom(roomNumber: "12345", players: [], hostDeviceID: "test")
-            return vm
-        }())
+        FunFactVotingView(vm: FunFactViewModel())
     }
 }

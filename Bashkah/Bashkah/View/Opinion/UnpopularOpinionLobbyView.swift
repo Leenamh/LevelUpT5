@@ -2,259 +2,219 @@
 //  UnpopularOpinionLobbyView.swift
 //  Bashkah
 //
-//  Created by Hneen on 24/08/1447 AH.
-//
-//
-//  Unpopularopinionlobbyview.swift
-//  Bashkah
-//
-//  Created by Hneen on 24/08/1447 AH.
-//
-//
-//  UnpopularOpinionLobbyView.swift
-//  Bashkah
-//
-//  Created on 24/08/1447 AH.
-//
 
 import SwiftUI
 
+// MARK: - Destination helper
+private enum LobbyDestination {
+    case writing
+    case voting
+}
+
 struct UnpopularOpinionLobbyView: View {
-    @StateObject var vm: UnpopularOpinionLobbyVM
     @Environment(\.dismiss) private var dismiss
-    @State private var cardsAppeared = false
-    @State private var pulseAnimation = false
+    @ObservedObject var vm: UnpopularOpinionViewModel
+
+    private var activeDestination: LobbyDestination? {
+        switch vm.phase {
+        case .writing:                           return .writing
+        case .voting, .results, .finished:       return .voting
+        default:                                 return nil
+        }
+    }
 
     var body: some View {
         ZStack {
-            // Animated background
-            LinearGradient(
-                colors: [
-                    Color("Background"),
-                    Color(hex: "56805D").opacity(0.05)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
-            
+            Color("Background")
+                .ignoresSafeArea()
+
             VStack(spacing: 0) {
-                // Header
                 headerView
-                
-                // Title
-                titleView
-                
-                // Player Count with pulse
-                playerCountView
-                
-                Spacer()
-                    .frame(height: 35)
-                
-                // Players in circle layout
-                playersCircle
-                
-                Spacer()
-                
-                // Start Button (Host only)
-                if vm.isHost {
-                    startButton
-                }
+                    .padding(.top, 50)
+                    .padding(.horizontal, 20)
+
+                roomNumberCard
+                    .padding(.top, 28)
+
+                playersGrid
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomArea
+                    .padding(.bottom, 40)
             }
         }
         .navigationBarBackButtonHidden(true)
-        .onAppear {
-            withAnimation(.spring(response: 0.8, dampingFraction: 0.7).delay(0.3)) {
-                cardsAppeared = true
+        .navigationDestination(
+            isPresented: Binding(
+                get:  { activeDestination != nil },
+                set:  { _ in }
+            )
+        ) {
+            switch activeDestination {
+            case .writing:
+                UnpopularOpinionWritingView(vm: vm)
+            case .voting, .none:
+                UnpopularOpinionVotingView(vm: vm)
             }
-            startPulse()
         }
     }
-    
+
     // MARK: - Header
     private var headerView: some View {
         HStack {
-            Button(action: {
+            Color.clear.frame(width: 44, height: 44)
+
+            Spacer()
+
+            Text("بانتظار اللاعبين")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(Color("FontColorBlack"))
+
+            Spacer()
+
+            Button {
+                vm.leaveRoom()
                 dismiss()
-            }) {
+            } label: {
                 ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(hex: "56805D").opacity(0.25), Color(hex: "56805D").opacity(0.1)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 44, height: 44)
-                    
-                    Image(systemName: "chevron.backward")
-                        .foregroundColor(Color(hex: "56805D"))
+                    LinearGradient(
+                        colors: [Color("Green2").opacity(0.3), Color("Green2").opacity(0.1)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                    .frame(width: 44, height: 44).cornerRadius(22)
+
+                    Image(systemName: "chevron.forward")
+                        .foregroundColor(Color("Green2"))
                         .font(.system(size: 20, weight: .bold))
                 }
             }
-            
-            Spacer()
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 50)
+        .environment(\.layoutDirection, .leftToRight)
     }
-    
-    // MARK: - Title
-    private var titleView: some View {
-        VStack(spacing: 10) {
-            Text("بانتظار اللاعبين")
-                .font(.system(size: 28, weight: .bold))
-                .foregroundColor(.black)
-        }
-        .padding(.top, -40)
-    }
-    
-    // MARK: - Player Count
-    private var playerCountView: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "person.2.fill")
-                .font(.system(size: 18))
-                .foregroundColor(Color(hex: "56805D"))
-            
-            Text("\(vm.room.players.count)/6 لاعبين")
-                .font(.system(size: 17, weight: .bold))
-                .foregroundColor(Color(hex: "56805D"))
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 11)
-        .background(
-            Capsule()
-                .fill(Color(hex: "56805D").opacity(0.15))
-        )
-        .scaleEffect(pulseAnimation ? 1.08 : 1.0)
-        .padding(.top, 20)
-    }
-    
-    // MARK: - Players Circle
-    private var playersCircle: some View {
-        let players = vm.room.players
-        
-        return ZStack {
-            // Players positioned in circle
-            ForEach(Array(players.enumerated()), id: \.element.id) { index, player in
-                UOPlayerCardCircular(player: player, appeared: cardsAppeared, rotation: rotationForIndex(index))
-                    .offset(
-                        x: cos(angleForIndex(index, total: players.count)) * 120,
-                        y: sin(angleForIndex(index, total: players.count)) * 120
-                    )
-            }
-        }
-        .frame(height: 450)
-    }
-    
-    // MARK: - Start Button
-    private var startButton: some View {
-        NavigationLink(value: AppRoute.unpopularVoting(room: vm.room, currentPlayerID: vm.room.players.first?.id ?? UUID())) {
-            ZStack {
-                LinearGradient(
-                    colors: vm.isHost ? [
-                        Color(hex: "56805D"),
-                        Color(hex: "56805D").opacity(0.8)
-                    ] : [
-                        Color.gray.opacity(0.5),
-                        Color.gray.opacity(0.3)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .frame(width: 180, height: 56)
-                .cornerRadius(28)
-                .shadow(
-                    color: vm.isHost ? Color(hex: "56805D").opacity(0.5) : Color.gray.opacity(0.2),
-                    radius: 15,
-                    x: 0,
-                    y: 8
-                )
-                
-                Text("ابدأ")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(.white)
-            }
-        }
-        .disabled(!vm.isHost)
-        .scaleEffect(vm.isHost && pulseAnimation ? 1.05 : 1.0)
-        .padding(.bottom, 60)
-    }
-    
-    // MARK: - Helper Functions
-    private func angleForIndex(_ index: Int, total: Int) -> Double {
-        let angleStep = (2 * .pi) / Double(total)
-        return angleStep * Double(index) - .pi / 2
-    }
-    
-    private func rotationForIndex(_ index: Int) -> Double {
-        let tilts = [-12.0, 8.0, -15.0, 10.0, -8.0, 12.0, -10.0, 15.0]
-        return tilts[index % tilts.count]
-    }
-    
-    private func startPulse() {
-        withAnimation(
-            Animation.easeInOut(duration: 1.3)
-                .repeatForever(autoreverses: true)
-        ) {
-            pulseAnimation = true
-        }
-    }
-}
 
-// MARK: - Player Card Circular for Unpopular Opinion
-struct UOPlayerCardCircular: View {
-    let player: UOPlayer
-    let appeared: Bool
-    let rotation: Double
-    
-    var body: some View {
+    // MARK: - Room Number Card
+    private var roomNumberCard: some View {
         VStack(spacing: 6) {
-            // Card with animation
-            Image("unpopularOpinionFront")
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 75, height: 75)
-                .rotationEffect(.degrees(rotation))
-                .shadow(color: Color(hex: "56805D").opacity(0.35), radius: 10, x: 0, y: 6)
-                .scaleEffect(appeared ? 1.0 : 0.5)
-                .opacity(appeared ? 1.0 : 0.0)
-            
-            // Player name
-            Text(player.name)
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(.black)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule()
-                        .fill(Color.white.opacity(0.9))
-                        .shadow(color: .black.opacity(0.1), radius: 3, x: 0, y: 2)
+            Text("رقم الغرفة")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Color("Green2").opacity(0.8))
+
+            HStack(spacing: 12) {
+                Text(vm.room?.roomNumber ?? "—")
+                    .font(.system(size: 52, weight: .bold))
+                    .foregroundColor(Color("FontColorBlack"))
+                    .kerning(6)
+
+                Button { vm.copyRoomNumber() } label: {
+                    Image(systemName: "doc.on.doc")
+                        .foregroundColor(Color("Green2"))
+                        .font(.system(size: 18, weight: .semibold))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
+        .background(
+            RoundedRectangle(cornerRadius: 20)
+                .fill(Color("Green2").opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20)
+                        .stroke(Color("Green2").opacity(0.25), lineWidth: 1)
                 )
-                .opacity(appeared ? 1.0 : 0.0)
+        )
+        .padding(.horizontal, 24)
+    }
+
+    // MARK: - Players Grid
+    private var playersGrid: some View {
+        let columns = [
+            GridItem(.flexible(), spacing: 16),
+            GridItem(.flexible(), spacing: 16),
+            GridItem(.flexible(), spacing: 16)
+        ]
+
+        return ScrollView {
+            LazyVGrid(columns: columns, spacing: 24) {
+                ForEach(vm.players) { player in
+                    playerCard(player: player)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .animation(.spring(response: 0.45, dampingFraction: 0.7), value: vm.players.count)
+        }
+    }
+
+    // MARK: - Single Player Card
+    private func playerCard(player: UOPlayer) -> some View {
+        VStack(spacing: 6) {
+            Image("UPCards")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 90, height: 90)
+                .rotationEffect(.degrees(Double.random(in: -12...12)))
+                .shadow(color: Color("Green2").opacity(0.2), radius: 6, x: 0, y: 3)
+
+            Text(player.name)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(Color("FontColorBlack"))
+                .lineLimit(1)
+                .frame(maxWidth: 80)
+
+            if player.isHost {
+                Text("مضيف")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(Color("Green2"))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color("Green2").opacity(0.15))
+                    .cornerRadius(6)
+            }
+        }
+    }
+
+    // MARK: - Bottom Area
+    @ViewBuilder
+    private var bottomArea: some View {
+        VStack(spacing: 14) {
+            if vm.isHost {
+                if vm.players.count < 2 {
+                    Text("يجب أن يكون هناك لاعبان على الأقل")
+                        .font(.system(size: 13))
+                        .foregroundColor(.gray)
+                }
+
+                Button { vm.startGame() } label: {
+                    ZStack {
+                        LinearGradient(
+                            colors: vm.players.count >= 2
+                                ? [Color("Green2"), Color("Green2").opacity(0.8)]
+                                : [Color.gray.opacity(0.4), Color.gray.opacity(0.3)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                        .frame(maxWidth: .infinity).frame(height: 56).cornerRadius(28)
+                        .shadow(color: vm.players.count >= 2 ? Color("Green2").opacity(0.4) : .clear,
+                                radius: 12, x: 0, y: 6)
+
+                        Text("ابدأ اللعبة")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(vm.players.count >= 2 ? .white : .white.opacity(0.4))
+                    }
+                }
+                .disabled(vm.players.count < 2)
+                .padding(.horizontal, 24)
+
+            } else {
+                Text("في انتظار المضيف لبدء اللعبة")
+                    .font(.system(size: 13))
+                    .foregroundColor(.gray)
+            }
         }
     }
 }
 
 #Preview {
     NavigationStack {
-        UnpopularOpinionLobbyView(
-            vm: UnpopularOpinionLobbyVM(
-                room: UORoom(
-                    code: "12345",
-                    players: [
-                        UOPlayer(name: "حصة"),
-                        UOPlayer(name: "حنين"),
-                        UOPlayer(name: "لينا"),
-                        UOPlayer(name: "نورة"),
-                        UOPlayer(name: "سارة"),
-                        UOPlayer(name: "مها")
-                    ]
-                ),
-                isHost: true
-            )
-        )
+        UnpopularOpinionLobbyView(vm: UnpopularOpinionViewModel())
     }
 }

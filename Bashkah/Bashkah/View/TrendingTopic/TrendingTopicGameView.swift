@@ -2,163 +2,129 @@
 //  TrendingTopicGameView.swift
 //  Bashkah
 //
-//  Created by Najd Alsabi on 16/08/1447 AH.
-//
 
 import SwiftUI
 
 struct TrendingTopicGameView: View {
-    @StateObject var vm: TrendingTopicGameVM
     @Environment(\.dismiss) private var dismiss
-    
-    @State private var showCard = false
-    @State private var cardRotation: Double = 0
-    @State private var isFlipped = false
-    @State private var buttonScale: CGFloat = 1.0
+    @ObservedObject var vm: TrendingTopicViewModel
 
     var body: some View {
         ZStack {
-            // Background gradient
             LinearGradient(
-                colors: [
-                    Color("Background"),
-                    Color("DarkBlue").opacity(0.05)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
+                colors: [Color("Background"), Color("DarkBlue").opacity(0.05)],
+                startPoint: .top, endPoint: .bottom
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                // Top bar
-                HStack {
-                    Spacer()
-                    
-                    // Exit Button
-                    Button {
-                        hapticFeedback()
-                        dismiss()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color("DarkBlue").opacity(0.2), Color("DarkBlue").opacity(0.1)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                                .frame(width: 44, height: 44)
-                            
-                            Image(systemName: "rectangle.portrait.and.arrow.right")
-                                .foregroundStyle(Color("DarkBlue"))
-                                .font(.system(size: 20, weight: .bold))
-                        }
-                    }
-                }
-                .padding(.top, 20)
-                .padding(.bottom, 20)
+            if vm.phase == .finished {
+                finishedView
+            } else {
+                gameContent
+            }
+        }
+        .navigationBarBackButtonHidden(true)
+        .environment(\.layoutDirection, .rightToLeft)
+    }
 
-                Spacer()
-                
-                // Card
+    // MARK: - Game Content
+    private var gameContent: some View {
+        VStack(spacing: 0) {
+            topBar
+            Spacer()
+            topicCard
+            Spacer()
+            bottomBar
+            Spacer().frame(height: 60)
+        }
+        .padding(.horizontal, 22)
+    }
+
+    // MARK: - Top Bar
+    private var topBar: some View {
+        HStack {
+            Button {
+                vm.leaveRoom()
+                dismiss()
+            } label: {
                 ZStack {
-                    // Card Back
-                    Image("TrendingTopicsBack1")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 283, height: 468)
-                        .rotation3DEffect(
-                            .degrees(cardRotation),
-                            axis: (x: 0, y: 1, z: 0)
-                        )
-                        .opacity(isFlipped ? 0 : 1)
-                    
-                    // Card Front with Topic
-                    ZStack {
-                        Image("TrendingTopicsBack1")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 283, height: 468)
-                        
-                        Text(vm.topic)
-                            .font(.system(size: 26, weight: .black))
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 70)
-                    }
-                    .rotation3DEffect(
-                        .degrees(cardRotation - 180),
-                        axis: (x: 0, y: 1, z: 0)
-                    )
-                    .opacity(isFlipped ? 1 : 0)
+                    Circle()
+                        .fill(LinearGradient(
+                            colors: [Color("DarkBlue").opacity(0.25), Color("DarkBlue").opacity(0.1)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ))
+                        .frame(width: 44, height: 44)
+
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .foregroundColor(Color("DarkBlue"))
+                        .font(.system(size: 18, weight: .bold))
                 }
-                .scaleEffect(showCard ? 1.0 : 0.8)
-                .opacity(showCard ? 1.0 : 0.0)
+            }
 
-                Spacer()
+            Spacer()
 
-                // Next Button
+            // Round counter
+            if vm.totalTopics > 0 {
+                Text("\(vm.currentIndex + 1)/\(vm.totalTopics)")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(Color("DarkBlue"))
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(Capsule().fill(Color("DarkBlue").opacity(0.12)))
+            }
+        }
+        .environment(\.layoutDirection, .leftToRight)
+        .padding(.top, 20).padding(.bottom, 20)
+    }
+
+    // MARK: - Topic Card
+    private var topicCard: some View {
+        ZStack {
+            Image("TrendingTopicsBack1")
+                .resizable().scaledToFit()
+                .frame(width: 283, height: 468)
+                .shadow(color: Color("DarkBlue").opacity(0.3), radius: 20, x: 0, y: 10)
+
+            Text(vm.currentTopic)
+                .font(.system(size: 26, weight: .black))
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.black)
+                .padding(.horizontal, 70)
+        }
+        .id(vm.currentIndex)
+    }
+
+    // MARK: - Bottom Bar
+    private var bottomBar: some View {
+        Group {
+            if vm.isHost {
                 Button {
-                    hapticFeedback()
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) {
-                        buttonScale = 0.95
-                    }
-                    
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) {
-                            buttonScale = 1.0
-                        }
-                        
-                        // Flip card back
-                        withAnimation(.easeInOut(duration: 0.4)) {
-                            cardRotation += 180
-                            isFlipped.toggle()
-                        }
-                        
-                        // Wait then load next topic
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                            vm.nextTopic()
-                            
-                            // Flip to show new topic
-                            withAnimation(.easeInOut(duration: 0.4).delay(0.2)) {
-                                cardRotation += 180
-                                isFlipped.toggle()
-                            }
-                        }
-                    }
+                    vm.nextTopic()
                 } label: {
                     HStack(spacing: 10) {
-                        Text("التالي")
+                        Text(vm.isLastTopic ? "إنهاء اللعبة" : "التالي")
                             .font(.system(size: 18, weight: .bold))
-                        
-                        Image(systemName: "arrow.left.circle.fill")
-                            .font(.system(size: 22))
+                        if !vm.isLastTopic {
+                            Image(systemName: "arrow.left.circle.fill")
+                                .font(.system(size: 22))
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 22))
+                        }
                     }
                     .foregroundColor(.white)
                     .frame(width: 280, height: 58)
                     .background(
                         ZStack {
                             RoundedRectangle(cornerRadius: 29)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [
-                                            Color("DarkBlue"),
-                                            Color("DarkBlue").opacity(0.8)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                            
+                                .fill(LinearGradient(
+                                    colors: [Color("DarkBlue"), Color("DarkBlue").opacity(0.8)],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing
+                                ))
                             RoundedRectangle(cornerRadius: 29)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(0.3), Color.clear],
-                                        startPoint: .topLeading,
-                                        endPoint: .center
-                                    )
-                                )
+                                .fill(LinearGradient(
+                                    colors: [Color.white.opacity(0.3), Color.clear],
+                                    startPoint: .topLeading, endPoint: .center
+                                ))
                         }
                     )
                     .shadow(color: Color("DarkBlue").opacity(0.4), radius: 15, x: 0, y: 8)
@@ -167,48 +133,62 @@ struct TrendingTopicGameView: View {
                             .stroke(Color.white.opacity(0.3), lineWidth: 1)
                     )
                 }
-                .scaleEffect(buttonScale)
-                .opacity(showCard ? 1.0 : 0.0)
-                
-                Spacer()
-                    .frame(height: 60)
+            } else {
+                // Non-host: waiting indicator
+                Text("في انتظار المضيف...")
+                    .font(.system(size: 14)).foregroundColor(.gray)
+                    .frame(height: 58)
             }
-            .padding(.horizontal, 22)
-        }
-        .environment(\.layoutDirection, .rightToLeft)
-        .navigationBarBackButtonHidden(true)
-        .onAppear {
-            startAnimations()
         }
     }
-    
-    private func startAnimations() {
-        // Show card with flip animation
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            withAnimation(.spring(response: 0.7, dampingFraction: 0.7)) {
-                showCard = true
-            }
-            
-            // Flip to show topic
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                withAnimation(.easeInOut(duration: 0.6)) {
-                    cardRotation = 180
-                    isFlipped = true
+
+    // MARK: - Finished View
+    private var finishedView: some View {
+        VStack(spacing: 30) {
+            Spacer()
+
+            Image("TrendingTopicsFront")
+                .resizable().scaledToFit()
+                .frame(width: 160, height: 260)
+                .rotationEffect(.degrees(-8))
+                .shadow(color: Color("DarkBlue").opacity(0.3), radius: 20, x: 0, y: 10)
+
+            Text("🎉")
+                .font(.system(size: 60))
+
+            Text("انتهت الجلسة!")
+                .font(.system(size: 32, weight: .bold))
+                .foregroundColor(Color("FontColorBlack"))
+
+            Text("تمت مناقشة \(vm.totalTopics) موضوع")
+                .font(.system(size: 16)).foregroundColor(.gray)
+
+            Spacer()
+
+            Button {
+                vm.leaveRoom()
+                dismiss()
+            } label: {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color("DarkBlue"), Color("DarkBlue").opacity(0.8)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                    .frame(width: 280, height: 56).cornerRadius(28)
+                    .shadow(color: Color("DarkBlue").opacity(0.4), radius: 12, x: 0, y: 6)
+
+                    Text("العودة للرئيسية")
+                        .font(.system(size: 18, weight: .bold)).foregroundColor(.white)
                 }
             }
+            .padding(.bottom, 60)
         }
-    }
-    
-    private func hapticFeedback() {
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
+        .padding(.horizontal, 22)
     }
 }
 
 #Preview {
     NavigationStack {
-        TrendingTopicGameView(
-            vm: TrendingTopicGameVM()
-        )
+        TrendingTopicGameView(vm: TrendingTopicViewModel())
     }
 }
